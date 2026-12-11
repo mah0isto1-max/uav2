@@ -233,7 +233,7 @@ local state = {
   ws           = nil,
   wsConnected  = false,
   wsErr        = nil,
-  mode         = "HOVER", -- "HOVER" | "ORBIT" | "LOCK" | "RTH" | "LAND_SCAN" | "LAND" | "LANDED" | "SELF_RIGHT"
+  mode         = "HOVER", -- "HOVER" | "ORBIT" | "LOCK" | "RTH" | "GOTO_LAND" | "LAND_SCAN" | "LAND" | "LANDED" | "SELF_RIGHT"
   prevMode     = "HOVER",
   homeX        = p0.x,
   homeY        = p0.y,
@@ -333,6 +333,24 @@ local function handleCommand(cmd)
       startLandSearch(state.curPos.x, state.curPos.z)
       logLine("CMD LAND_SCAN")
     end
+  elseif act == "land_now" then
+    if state.mode ~= "LANDED" then
+      state.lockId      = nil
+      state.goalX       = state.curPos.x
+      state.goalZ       = state.curPos.z
+      state.targetX     = state.curPos.x
+      state.targetZ     = state.curPos.z
+      state.landGroundY = nil -- skip uneven re-scan check for forced instant landing!
+      state.mode        = "LAND"
+      logLine("CMD LAND_NOW (instant)")
+    end
+  elseif act == "goto_land" and cmd.x and cmd.z then
+    state.targetX     = tonumber(cmd.x)
+    state.targetZ     = tonumber(cmd.z)
+    state.lockId      = nil
+    state.landGroundY = nil
+    state.mode        = "GOTO_LAND"
+    logLine(string.format("CMD GOTO_LAND (%.1f, %.1f) alt=%.0f", state.targetX, state.targetZ, state.targetAgl))
   elseif act == "takeoff" then
     if state.mode == "LANDED" or state.mode == "LAND" or state.mode == "LAND_SCAN" then
       state.targetX = state.curPos.x
@@ -459,7 +477,7 @@ local function sensorLoop()
       local d = readLidarRay(lidarDown)
       if d and d > 0.1 then
         state.agl = d
-        if state.mode == "HOVER" or state.mode == "ORBIT" or state.mode == "LOCK" or state.mode == "RTH" then
+        if state.mode == "HOVER" or state.mode == "ORBIT" or state.mode == "LOCK" or state.mode == "RTH" or state.mode == "GOTO_LAND" then
           local groundY  = pos.y - d * state.upY
           local desiredY = groundY + state.targetAgl
           if d < (state.targetAgl - 3.0) then
@@ -475,7 +493,7 @@ local function sensorLoop()
     end
 
     -- Front Lidar obstacle avoidance
-    if state.mode == "HOVER" or state.mode == "ORBIT" or state.mode == "LOCK" or state.mode == "RTH" or state.mode == "LAND_SCAN" then
+    if state.mode == "HOVER" or state.mode == "ORBIT" or state.mode == "LOCK" or state.mode == "RTH" or state.mode == "GOTO_LAND" or state.mode == "LAND_SCAN" then
       if state.upY > 0.70 then
         local fd = readLidarRay(lidarFront)
         state.frontDist = fd
@@ -696,6 +714,23 @@ local function flightLoop()
         state.targetYaw = math.atan2(-dz, dx)
       end
       maxSpd = TRANSIT_SPEED
+
+    elseif state.mode == "GOTO_LAND" then
+      state.goalX = state.targetX
+      state.goalZ = state.targetZ
+      local dx = state.goalX - pos.x
+      local dz = state.goalZ - pos.z
+      local d2 = dx*dx + dz*dz
+      if d2 > 4.0 then
+        state.targetYaw = math.atan2(-dz, dx)
+      end
+      maxSpd = TRANSIT_SPEED
+      -- Arrived over target coordinates -> immediately start instant landing!
+      if d2 < 3.5 and state.speed < 2.2 then
+        state.landGroundY = nil
+        state.mode = "LAND"
+        logLine(string.format("GOTO_LAND arrived at (%.1f, %.1f) -> LAND", pos.x, pos.z))
+      end
 
     elseif state.mode == "ORBIT" or state.mode == "LOCK" then
       local dxC = pos.x - state.targetX

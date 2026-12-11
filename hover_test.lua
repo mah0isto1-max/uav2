@@ -1,12 +1,12 @@
 -- ============================================================================
--- hover_test.lua (v6) — Dead-Still 10m AGL Hover + Snappy 6-DOF Stabilization
--- Tuned directly from v5 hover.log:
---   - Altitude & 10 Hz Lua mixer were already rock-solid (ferr=0.0, vy=0.00)!
---   - Fixed horizontal orbiting: raised attitude stiffness to match real
---     inertia (I = 14.5..28.6) -> KP_TILT=45, KD_TILT=28, MAX_TORQUE=25
---     so tilt tracks desired acceleration in ~0.4s instead of 2.5s!
---   - Added stronger horizontal velocity damping (KD_VEL=1.8, KP_POS=0.35).
---   - Added Q / E keys to test left/right Yaw rotation!
+-- hover_test.lua (v7) — Rock-Solid Dead-Still 10m AGL Hover + 6-DOF Control
+-- Tuned from v6 hover.log:
+--   - v6 locked Y (+-0.08m) and X (+-0.2m), leaving only slow +-1.5m Z swing
+--     because v6 tilted the heavy pitch axis instead of using the 8 real
+--     local +-Z RCS nozzles!
+--   - v7 splits horizontal control:
+--       * Local +-Z component -> DIRECT horizontal RCS thrust (instant stop!)
+--       * Local +-X component -> gentle roll tilt (fast axis, already +-0.2m!)
 --
 -- Controls:
 --   Space / Shift : +1m / -1m target height
@@ -21,20 +21,23 @@ local LAND_SPEED     = 0.65  -- landing speed (m/s)
 local TOUCHDOWN_DIST = 1.25  -- bottom Lidar cutoff for landing
 local MAX_LOG_TICKS  = 250   -- 25s of 10 Hz telemetry
 
--- Attitude PID (matched to real inertia I = 14.5..28.6 at 10 Hz -> snappy, zero overshoot!)
-local KP_TILT    = 45.0
-local KD_TILT    = 28.0
+-- Attitude PID (crisp, zero overshoot at 10 Hz)
+local KP_TILT    = 50.0
+local KD_TILT    = 30.0
 local KP_YAW     = 22.0
 local KD_YAW     = 16.0
-local MAX_TORQUE = 25.0
+local MAX_TORQUE = 28.0
 
--- Altitude & Horizontal Position PID (heavily damped -> zero orbiting!)
+-- Altitude & Horizontal Position PID
 local KP_ALT     = 1.2
 local KD_ALT     = 2.2
 local KI_ALT     = 0.30
-local KP_POS     = 0.35
-local KD_VEL     = 1.80
-local MAX_TILT_A = 1.6   -- max horizontal accel via tilt (~8 deg)
+local KP_POS_Z   = 1.0   -- direct RCS axis (local Z): crisp and instant!
+local KD_VEL_Z   = 2.4
+local KP_POS_X   = 0.45  -- roll-tilt axis (local X): smooth & overdamped
+local KD_VEL_X   = 1.90
+local MAX_TILT_A = 1.4   -- max lateral accel via roll (~7 deg)
+local MAX_Z_A    = 3.0   -- max direct local-Z accel via RCS nozzles
 
 -- ---------- API Check ----------
 if not ship or not thrusters then
@@ -196,9 +199,9 @@ local state = {
   lastErr   = "OK",
 }
 
-logLine(string.format("=== HOVER LOG v6 (Snappy 10Hz) | mass=%.2f | p0=(%.2f,%.2f,%.2f) | targetY=%.2f ===",
-  st0.mass, p0.x, p0.y, p0.z, state.targetY))
-logLine("tick dt | errX errY errZ | vx vy vz | tilt | wx wy wz | fy | tx ty tz | agl | ferr terr")
+logLine(string.format("=== HOVER LOG v7 (Direct Z-RCS + Roll X) | mass=%.2f | targetY=%.2f ===",
+  st0.mass, state.targetY))
+logLine("tick dt | errX errY errZ | vx vy vz | tilt | fLocY fLocZ | tx ty tz | agl | ferr terr")
 
 -- ---------- Main Control Loop (10 Hz) ----------
 local function flightLoop()
@@ -267,20 +270,32 @@ local function flightLoop()
       ay = clamp((desiredVy - vy) * KD_ALT + state.altInt * KI_ALT, -3.5, 4.5)
     end
 
-    local ax = clamp(errX * KP_POS - vx * KD_VEL, -MAX_TILT_A, MAX_TILT_A)
-    local az = clamp(errZ * KP_POS - vz * KD_VEL, -MAX_TILT_A, MAX_TILT_A)
+    -- Project horizontal error & velocity onto drone's local Z (has RCS!) and local X (roll-only!)
+    local zAxisW = quatRotate(q, { x = 0, y = 0, z = 1 })
+    local zHoriz = normalize({ x = zAxisW.x, y = 0, z = zAxisW.z })
+    local xAxisW = quatRotate(q, { x = 1, y = 0, z = 0 })
+    local xHoriz = normalize({ x = xAxisW.x, y = 0, z = xAxisW.z })
 
-    local desiredUp = normalize({ x = ax, y = gMag, z = az })
+    local errLocZ = errX * zHoriz.x + errZ * zHoriz.z
+    local velLocZ = vx   * zHoriz.x + vz   * zHoriz.z
+    local aLocZ   = clamp(errLocZ * KP_POS_Z - velLocZ * KD_VEL_Z, -MAX_Z_A, MAX_Z_A)
 
-    local totalLift = mass * (gMag + ay) / math.max(0.5, upWorld.y)
-    local forceW = {
-      x = upWorld.x * totalLift,
-      y = upWorld.y * totalLift,
-      z = upWorld.z * totalLift,
-    }
+    local errLocX = errX * xHoriz.x + errZ * xHoriz.z
+    local velLocX = vx   * xHoriz.x + vz   * xHoriz.z
+    local aLocX   = clamp(errLocX * KP_POS_X - velLocX * KD_VEL_X, -MAX_TILT_A, MAX_TILT_A)
+
+    -- Tilt ONLY along local X (sideways); local Z is handled directly by the 8 horizontal RCS nozzles!
+    local desiredUp = normalize({
+      x = xHoriz.x * aLocX,
+      y = gMag,
+      z = xHoriz.z * aLocX,
+    })
+
+    local fLocY = mass * (gMag + ay) / math.max(0.5, upWorld.y)
+    local fLocZ = mass * aLocZ
 
     local tiltErr  = cross(upWorld, desiredUp)
-    local fwdWorld = (st.computerAxes and st.computerAxes.right) or quatRotate(q, { x = 1, y = 0, z = 0 })
+    local fwdWorld = (st.computerAxes and st.computerAxes.right) or xAxisW
     local curYaw   = getYaw(fwdWorld)
     local yawErr   = wrapAngle(state.targetYaw - curYaw)
 
@@ -290,19 +305,18 @@ local function flightLoop()
       z = clamp(tiltErr.z * KP_TILT - wz * KD_TILT, -MAX_TORQUE, MAX_TORQUE),
     }
 
-    local fLoc = quatRotateInv(q, forceW)
     local tLoc = quatRotateInv(q, torqueW)
 
-    local thrustsMap, ferr, terr = solveNozzles(fLoc.x, fLoc.y, fLoc.z, tLoc.x, tLoc.y, tLoc.z)
+    local thrustsMap, ferr, terr = solveNozzles(0.0, fLocY, fLocZ, tLoc.x, tLoc.y, tLoc.z)
 
     local ok, err = pcall(thrusters.setAll, thrustsMap)
     state.lastErr = ok and "OK" or tostring(err)
 
     if tick <= MAX_LOG_TICKS then
       logLine(string.format(
-        "%03d %.2f | %+.2f %+.2f %+.2f | %+.2f %+.2f %+.2f | %.1f | %+.2f %+.2f %+.2f | %+.1f | %+.2f %+.2f %+.2f | %s | %.1f %.2f",
+        "%03d %.2f | %+.2f %+.2f %+.2f | %+.2f %+.2f %+.2f | %.1f | %+.1f %+.1f | %+.2f %+.2f %+.2f | %s | %.1f %.2f",
         tick, dt, errX, errY, errZ, vx, vy, vz, state.tiltDeg,
-        wx, wy, wz, forceW.y, torqueW.x, torqueW.y, torqueW.z,
+        fLocY, fLocZ, torqueW.x, torqueW.y, torqueW.z,
         state.agl and string.format("%.2f", state.agl) or "-", ferr, terr
       ))
       if tick % 20 == 0 and logFile then logFile.flush() end
@@ -311,7 +325,7 @@ local function flightLoop()
     if tick % 10 == 0 then
       term.clear()
       term.setCursorPos(1, 1)
-      print("=== HOVER TEST v6 (10Hz) ===")
+      print("=== HOVER TEST v7 (DEAD-STILL) ===")
       print(("Mode: %-5s | dt: %.2fs | Tilt: %.1f deg"):format(state.mode, dt, state.tiltDeg))
       print(("PosErr: %+.2f, %+.2f, %+.2f"):format(errX, errY, errZ))
       print(("LidarD: %s / Goal: %.1fm"):format(

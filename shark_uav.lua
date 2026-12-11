@@ -373,6 +373,8 @@ local state = {
   targetX      = p0.x,
   targetZ      = p0.z,
   lockId       = nil,
+  lockCat      = nil,
+  lockName     = nil,
   chasePlayer  = nil,
   lastPlayerAt = -999,
   goalX        = p0.x,
@@ -449,9 +451,21 @@ local function handleCommand(cmd)
     logLine(string.format("CMD HOVER (%.1f, %.1f) alt=%.0f", state.targetX, state.targetZ, state.targetAgl))
   elseif act == "lock" and cmd.id ~= nil then
     state.lockId      = tostring(cmd.id)
+    state.lockCat     = cmd.cat and tostring(cmd.cat) or nil
+    state.lockName    = cmd.name and tostring(cmd.name) or nil
     state.chasePlayer = nil
+    -- Snap initial target position immediately from current radar list
+    for _, r in ipairs(state.radars) do
+      if r.id == state.lockId then
+        state.targetX  = r.x
+        state.targetZ  = r.z
+        state.lockCat  = r.cat
+        state.lockName = r.name
+        break
+      end
+    end
     state.mode        = "LOCK"
-    logLine("CMD LOCK id=" .. state.lockId)
+    logLine("CMD LOCK id=" .. state.lockId .. " cat=" .. tostring(state.lockCat) .. " name=" .. tostring(state.lockName))
   elseif act == "patrol_players" then
     state.patrolX     = cmd.x and tonumber(cmd.x) or state.curPos.x
     state.patrolZ     = cmd.z and tonumber(cmd.z) or state.curPos.z
@@ -589,7 +603,7 @@ local function lidarScanLoop()
               local etype = string.lower(tostring(h.entity.type or ""))
               local isPl = (tostring(h.type or "") == "player") or (etype == "minecraft:player")
               local ename = tostring(h.entity.name or (isPl and "Player" or etype:gsub("^[^:]+:", "")))
-              local ek = (isPl and "P:" or "E:") .. ename .. ":" .. math.floor(ex / 2) .. "," .. math.floor(ez / 2)
+              local ek = isPl and ("P:" .. ename) or ("E:" .. ename .. ":" .. math.floor(ex / 2) .. "," .. math.floor(ez / 2))
               if not entsByKey[ek] then
                 local dx, dy, dz = ex - posNow.x, ey - posNow.y, ez - posNow.z
                 entsByKey[ek] = {
@@ -772,12 +786,49 @@ local function sensorLoop()
         state.mode        = "PATROL_PLAYERS"
       end
     elseif state.mode == "LOCK" and state.lockId then
+      local matched = nil
+      -- 1. Exact ID match
       for _, r in ipairs(allRadars) do
         if r.id == state.lockId then
-          state.targetX = r.x
-          state.targetZ = r.z
+          matched = r
           break
         end
+      end
+      -- 2. Match by player nickname if handoff occurred between Radar <-> Lidar
+      if not matched and state.lockCat == "PLAYER" and state.lockName and state.lockName ~= "" then
+        for _, r in ipairs(allRadars) do
+          if r.cat == "PLAYER" and r.name == state.lockName then
+            matched = r
+            state.lockId = r.id
+            break
+          end
+        end
+      end
+      -- 3. Nearest-neighbor re-association (keeps lock on moving mobs/players even if ID changes!)
+      if not matched then
+        local bestD2 = 144.0 -- 12-block tracking gate around last known position
+        for _, r in ipairs(allRadars) do
+          local sameCat = (not state.lockCat) or (r.cat == state.lockCat)
+          local sameName = (not state.lockName) or (not r.name) or (r.name == state.lockName)
+          if sameCat and sameName then
+            local dx = r.x - state.targetX
+            local dz = r.z - state.targetZ
+            local d2 = dx*dx + dz*dz
+            if d2 < bestD2 then
+              bestD2 = d2
+              matched = r
+            end
+          end
+        end
+        if matched then
+          state.lockId = matched.id
+        end
+      end
+      if matched then
+        state.targetX  = matched.x
+        state.targetZ  = matched.z
+        state.lockCat  = matched.cat
+        if matched.name and matched.name ~= "" then state.lockName = matched.name end
       end
     end
 

@@ -254,6 +254,8 @@ local state = {
   -- Turtle mode ("неваляшка") state
   selfRightTicks = 0,
   -- Flat-ground landing search state
+  landOriginX  = p0.x,
+  landOriginZ  = p0.z,
   landCenterX  = p0.x,
   landCenterZ  = p0.z,
   landSpiral   = 0,
@@ -266,6 +268,8 @@ local state = {
 
 local function startLandSearch(px, pz)
   state.mode         = "LAND_SCAN"
+  state.landOriginX  = px
+  state.landOriginZ  = pz
   state.landCenterX  = px
   state.landCenterZ  = pz
   state.landSpiral   = 0
@@ -277,7 +281,7 @@ local function startLandSearch(px, pz)
   state.goalZ        = pz
 end
 
-logLine(string.format("=== HUNTER LOG v6 (Turtle + FlatLand) | mass=%.2f | radars=%d | targetY=%.2f ===",
+logLine(string.format("=== HUNTER LOG v7 (Smart Turtle + Fast FlatLand) | mass=%.2f | radars=%d | targetY=%.2f ===",
   st0.mass, #cachedRadars, state.targetY))
 logLine("tick dt mode | pos(x,y,z) | vel(x,y,z) spd | tilt upY | agl fDist obs | hErr desSpd | aLocX aLocZ | fLocY fLocZ | tx ty tz | plDist")
 
@@ -427,33 +431,43 @@ local function flightLoop()
       local fLocY, fLocZ = 0.0, 0.0
       local tLocX, tLocY, tLocZ = 0.0, 0.0, 0.0
 
-      if state.selfRightTicks <= 7 and upWorld.y < -0.2 then
-        -- Phase 1 (0.7s): Reverse thrust hop! Local -Y nozzles push STRAIGHT UP off the ground!
+      -- Phase 1 ONLY when truly upside down (upY < -0.55) to hop clear of the ground
+      if state.selfRightTicks <= 6 and upWorld.y < -0.55 then
         fLocY = -mass * (gMag + 7.5)
-        -- Gentle angular damping while hopping clear of the ground
         local wLoc = quatRotateInv(q, { x = wx, y = wy, z = wz })
         tLocX = clamp(-wLoc.x * 8.0, -10.0, 10.0)
         tLocY = clamp(-wLoc.y * 8.0, -10.0, 10.0)
         tLocZ = clamp(-wLoc.z * 8.0, -10.0, 10.0)
       else
-        -- Phase 2: Roll cleanly upright around the light local-Z axis while pushing UP in world!
+        -- Phase 2 (works at ANY angle: 95d, 100d, 140d, 180d!):
+        -- Rotate directly along the SHORTEST 3D axis from upWorld to (0, 1, 0)!
         local fWorldUp = { x = 0, y = mass * (gMag + 3.5), z = 0 }
         local fLocUp   = quatRotateInv(q, fWorldUp)
         fLocY = fLocUp.y
         fLocZ = fLocUp.z
 
-        local wLoc = quatRotateInv(q, { x = wx, y = wy, z = wz })
-        -- Target roll rate ~3.2 rad/s (~180 deg/s -> upright in ~0.8s!)
-        local targetRollRate = 3.2
-        tLocZ = clamp((targetRollRate - wLoc.z) * 14.0, -MAX_TORQUE, MAX_TORQUE)
-        tLocX = clamp(-wLoc.x * 16.0, -MAX_TORQUE, MAX_TORQUE)
-        tLocY = clamp(-wLoc.y * 12.0, -MAX_TORQUE, MAX_TORQUE)
+        local axisW = cross(upWorld, { x = 0, y = 1, z = 0 })
+        local axisLen = math.sqrt(axisW.x*axisW.x + axisW.y*axisW.y + axisW.z*axisW.z)
+        if axisLen < 0.15 then
+          -- Dead-center 180 deg: pick light local roll axis
+          axisW = quatRotate(q, { x = 0, y = 0, z = 1 })
+        else
+          axisW = { x = axisW.x / axisLen, y = axisW.y / axisLen, z = axisW.z / axisLen }
+        end
+
+        local targetRate = 3.0
+        local tW = {
+          x = clamp((axisW.x * targetRate - wx) * 18.0, -MAX_TORQUE, MAX_TORQUE),
+          y = clamp((axisW.y * targetRate - wy) * 18.0, -MAX_TORQUE, MAX_TORQUE),
+          z = clamp((axisW.z * targetRate - wz) * 18.0, -MAX_TORQUE, MAX_TORQUE),
+        }
+        local tL = quatRotateInv(q, tW)
+        tLocX, tLocY, tLocZ = tL.x, tL.y, tL.z
       end
 
       local thrustsMap = solveNozzles(0.0, fLocY, fLocZ, tLocX, tLocY, tLocZ)
       pcall(thrusters.setAll, thrustsMap)
 
-      -- Recovered upright! Resume previous mission smoothly
       if upWorld.y > 0.72 then
         state.mode = (state.prevMode == "SELF_RIGHT") and "PATROL" or state.prevMode
         state.targetY = pos.y + 3.0
@@ -478,7 +492,7 @@ local function flightLoop()
         term.setCursorPos(1, 1)
         print("=== TURTLE MODE (SELF-RIGHTING) ===")
         print(("Tilt: %.0f deg | upY: %+.2f | t: %d"):format(state.tiltDeg, upWorld.y, state.selfRightTicks))
-        print(("Phase: %s"):format(state.selfRightTicks <= 7 and "1: REVERSE HOP" or "2: ROLL UPRIGHT"))
+        print(("Phase: %s"):format((state.selfRightTicks <= 6 and upWorld.y < -0.55) and "1: REVERSE HOP" or "2: SHORTEST FLIP"))
         print("[X] Emergency Stop")
       end
       goto continue_loop
@@ -535,42 +549,42 @@ local function flightLoop()
       local off = PROBE_OFFSETS[state.landProbeIdx]
       state.goalX = state.landCenterX + off[1]
       state.goalZ = state.landCenterZ + off[2]
-      maxSpd = 3.0
+      maxSpd = 4.5
 
       local pdx = state.goalX - pos.x
       local pdz = state.goalZ - pos.z
-      if (pdx*pdx + pdz*pdz) < 0.8 and state.speed < 0.9 and upWorld.y > 0.94 and state.agl then
+      if (pdx*pdx + pdz*pdz) < 1.6 and upWorld.y > 0.92 and state.agl then
         state.landSettle = state.landSettle + 1
-        if state.landSettle >= 3 then
+        if state.landSettle >= 2 then
           state.landSamples[state.landProbeIdx] = pos.y - state.agl
           state.landSettle = 0
-          state.landProbeIdx = state.landProbeIdx + 1
 
-          if state.landProbeIdx > #PROBE_OFFSETS then
-            -- Evaluate flatness of all 5 ground samples
-            local minG, maxG = math.huge, -math.huge
-            for _, gy in ipairs(state.landSamples) do
-              if gy < minG then minG = gy end
-              if gy > maxG then maxG = gy end
-            end
-            local spread = maxG - minG
-            state.landSpread = spread
+          -- Check flatness immediately (FAIL FAST if already uneven!)
+          local minG, maxG = math.huge, -math.huge
+          for _, gy in ipairs(state.landSamples) do
+            if gy < minG then minG = gy end
+            if gy > maxG then maxG = gy end
+          end
+          local spread = maxG - minG
+          state.landSpread = spread
 
-            if spread <= LAND_FLAT_MAX then
-              -- FLAT CLEARING FOUND! Move to center and descend!
+          if spread > LAND_FLAT_MAX then
+            -- Uneven! Immediately advance spiral around ORIGINAL landOrigin (never circles back!)
+            state.landSpiral   = state.landSpiral + 1
+            local ang          = state.landSpiral * 1.15
+            local rad          = 8.0 + state.landSpiral * 4.5
+            state.landCenterX  = state.landOriginX + math.cos(ang) * rad
+            state.landCenterZ  = state.landOriginZ + math.sin(ang) * rad
+            state.landProbeIdx = 1
+            state.landSamples  = {}
+          else
+            state.landProbeIdx = state.landProbeIdx + 1
+            if state.landProbeIdx > #PROBE_OFFSETS then
+              -- ALL 5 POINTS FLAT! Move to center and land!
               state.goalX       = state.landCenterX
               state.goalZ       = state.landCenterZ
               state.landGroundY = (minG + maxG) * 0.5
               state.mode        = "LAND"
-            else
-              -- Uneven (mountain/hill/tree)! Expand spiral 6 blocks to next candidate spot
-              state.landSpiral   = state.landSpiral + 1
-              local ang          = state.landSpiral * 1.25
-              local rad          = 6.0 + state.landSpiral * 2.5
-              state.landCenterX  = pos.x + math.cos(ang) * rad
-              state.landCenterZ  = pos.z + math.sin(ang) * rad
-              state.landProbeIdx = 1
-              state.landSamples  = {}
             end
           end
         end
@@ -691,7 +705,7 @@ local function flightLoop()
     if tick % 10 == 0 then
       term.clear()
       term.setCursorPos(1, 1)
-      print("=== HUNTER UAV v6 (TURTLE+LAND) ===")
+      print("=== HUNTER UAV v7 (SMART TURTLE) ===")
       print(("Mode: %-9s | Spd: %.1f | Tilt: %.0f"):format(state.mode, state.speed, state.tiltDeg))
       print(("AGL: %s / %.0fm | Front: %s"):format(
         state.agl and string.format("%.1fm", state.agl) or "---",

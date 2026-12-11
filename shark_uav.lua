@@ -1,16 +1,13 @@
 -- ============================================================================
--- shark_uav.lua (v1) — SHARK-style Recon UAV with Real-Texture Lidar Mapping
---                    + 25 m/s Smooth 6-DOF Flight Core
---                    + Max-Range (64m, 90deg) Dual Lidar Scan -> Web GCS
---                    + Dual Aviation Radar Target Feed + Click-to-Orbit / Lock
---                    + Turtle Mode ("Неваляшка") + Flat-Ground Landing Search
---                    + Persistent Full Telemetry Log (shark.log)
+-- shark_uav.lua (v2) — SHARK Recon UAV (Max 4096-Ray Lidar + Battery Telemetry
+--                    + Rock-Solid Hover + Remote Player Patrol + 25 m/s Core)
 --
 -- Connections on UAV computer:
---   bottom   : Bottom Lidar (AGL + flat landing + 64m 180-deg terrain scan)
---   right    : Front Lidar (obstacle avoidance + 64m 180-deg forward scan)
---   Signal 2 : Signal Port -> Front Aviation Radar (Create Radar)
---   Signal 3 : Signal Port -> Back Aviation Radar (Create Radar)
+--   bottom   : Bottom Lidar (AGL + flat landing + 64m 90deg 4096-ray scan)
+--   right    : Front Lidar (obstacle avoidance + 64m 90deg 4096-ray scan)
+--   Signal 2 : Signal Port -> Front Aviation Radar
+--   Signal 3 : Signal Port -> Back Aviation Radar
+--   Signal 4 : Signal Port -> Accumulator (charge %, Wh, voltage, flight time)
 --
 -- Web GCS: ws://127.0.0.1:8765/uav (open http://127.0.0.1:8765 in browser)
 -- ============================================================================
@@ -18,29 +15,36 @@
 local WS_URL          = "ws://127.0.0.1:8765/uav"
 local RADAR_FRONT_PIN = 2
 local RADAR_BACK_PIN  = 3
+local BATTERY_PIN     = 4
 
-local DEFAULT_AGL     = 18.0  -- default cruise altitude (AGL)
-local DEFAULT_RADIUS  = 16.0  -- default SHARK orbit radius around target
-local ORBIT_SPEED     = 12.0  -- smooth recon orbit speed (m/s)
-local TRANSIT_SPEED   = 25.0  -- high-speed transit to target / lock (25 m/s!)
+local DEFAULT_AGL     = 18.0
+local DEFAULT_RADIUS  = 16.0
+local ORBIT_SPEED     = 12.0
+local PATROL_SPEED    = 10.0
+local TRANSIT_SPEED   = 25.0
 local BRAKE_DECEL     = 6.0
+local STANDOFF_DIST   = 5.0
+local LOST_TIMEOUT    = 5.0
 local DRONE_MARGIN    = 4.5
 local MAX_CLIMB_VEL   = 6.5
 local LAND_SPEED      = 0.65
 local TOUCHDOWN_DIST  = 1.25
-local MAX_LOG_TICKS   = 500   -- 50s of 10 Hz flight log -> shark.log
+local MAX_LOG_TICKS   = 1200  -- 2 min of 10 Hz telemetry -> shark.log
 
--- Lidar MAXIMUM range & wide hemisphere for real-texture mapping
-local LIDAR_MAX_RANGE = 64.0  -- Create: Propulsion hard max (getMaxRange() == 64.0)
-local LIDAR_MAX_ANGLE = 90.0  -- Create: Propulsion hard max (full 180-deg cone!)
-local LIDAR_SCAN_RAYS = 600   -- dense rays per scan, deduplicated per (bx, bz)
+-- Lidar ABSOLUTE MAXIMUM (Create: Propulsion hard limits)
+local LIDAR_MAX_RANGE = 64.0  -- getMaxRange() == 64.0
+local LIDAR_MAX_ANGLE = 90.0  -- getMaxAngle() == 90.0 (180-deg full cone)
+local LIDAR_SCAN_RAYS = 4096  -- getMaxScanRays() == 4096 (MAXIMUM!)
+
+-- ElectroEnergetics default single-cell accumulator capacity (~24V * 10000C / 3600 ≈ 66.7 Wh; auto-scaled if peripheral reports capacity)
+local DEFAULT_ACCUM_WH = 66.7
 
 -- Flat-ground landing search parameters
 local LAND_SCAN_AGL   = 6.5
 local LAND_PATCH_R    = 2.2
 local LAND_FLAT_MAX   = 0.55
 
--- Calibrated Attitude PID (zero rocking at 25 m/s)
+-- Calibrated Attitude PID
 local KP_TILT    = 65.0
 local KD_TILT    = 38.0
 local KP_YAW     = 22.0
@@ -53,7 +57,8 @@ local KD_ALT         = 2.2
 local KI_ALT         = 0.30
 local KV_Z           = 2.4
 local KV_X           = 0.72
-local MAX_TILT_HOVER = 1.4
+local KV_X_HOVER     = 0.42  -- ultra-smooth zero-wobble precision hover!
+local MAX_TILT_HOVER = 0.75
 local MAX_TILT_CHASE = 7.0
 local MAX_Z_A        = 10.0
 
@@ -131,11 +136,20 @@ local function solveNozzles(fx, fy, fz, tx, ty, tz)
   return out
 end
 
+-- ---------- Persistent Telemetry Logger (shark.log) ----------
+local logFile = fs.open("shark.log", "w")
+local function logLine(s)
+  if logFile then logFile.writeLine(s) end
+end
+
 -- ---------- Peripherals (cached once!) ----------
 local lidarDown  = peripheral.wrap("bottom")
 local lidarFront = peripheral.wrap("right")
 
 local cachedRadars = {}
+local batteryPeriph = nil
+local batteryPeriphType = "none"
+
 if cee then
   for _, pin in ipairs({ RADAR_FRONT_PIN, RADAR_BACK_PIN }) do
     if cee.hasPeripheral(pin) then
@@ -145,12 +159,18 @@ if cee then
       end
     end
   end
-end
-
--- ---------- Persistent Telemetry Logger (shark.log) ----------
-local logFile = fs.open("shark.log", "w")
-local function logLine(s)
-  if logFile then logFile.writeLine(s) end
+  if cee.hasPeripheral(BATTERY_PIN) then
+    batteryPeriph = cee.getPeripheral(BATTERY_PIN)
+    local okT, pt = pcall(cee.getPeripheralType, BATTERY_PIN)
+    if okT and pt then batteryPeriphType = tostring(pt) end
+    local mList = {}
+    if type(batteryPeriph) == "table" then
+      for k, _ in pairs(batteryPeriph) do mList[#mList + 1] = tostring(k) end
+    end
+    logLine("BATTERY PERIPH pin=4 type=" .. batteryPeriphType .. " methods=" .. table.concat(mList, ","))
+  else
+    logLine("BATTERY PIN 4: no peripheral (using analog/voltage/cee power telemetry)")
+  end
 end
 
 local function readLidarRay(lidar)
@@ -160,6 +180,106 @@ local function readLidarRay(lidar)
     return hit.distance or hit.dist
   end
   return nil
+end
+
+-- ---------- Battery & Electrical Telemetry Reader (Signal 4 + cee) ----------
+local function readPowerStats()
+  local busV = 0.0
+  local powerW = 0.0
+  local currentA = 0.0
+  local pct = nil
+  local energyWh = nil
+  local capWh = DEFAULT_ACCUM_WH
+  local src = "bus"
+
+  if cee then
+    local okV, v = pcall(cee.getPowerVoltage)
+    if okV and type(v) == "number" then busV = v end
+    local okW, w = pcall(cee.getDeliveredPower)
+    if okW and type(w) == "number" then powerW = w end
+    local okA, a = pcall(cee.getSupplyCurrent)
+    if okA and type(a) == "number" then currentA = a end
+
+    -- 1. Try peripheral on Signal 4 (if any energy/charge/gauge methods exist)
+    if batteryPeriph then
+      if batteryPeriph.getEnergy and batteryPeriph.getEnergyCapacity then
+        local ok1, e = pcall(batteryPeriph.getEnergy)
+        local ok2, c = pcall(batteryPeriph.getEnergyCapacity)
+        if ok1 and ok2 and type(e) == "number" and type(c) == "number" and c > 0 then
+          pct = (e / c) * 100.0
+          energyWh = e
+          capWh = c
+          src = "periph"
+        end
+      elseif batteryPeriph.getCharge then
+        local ok1, ch = pcall(batteryPeriph.getCharge)
+        if ok1 and type(ch) == "number" then
+          pct = (ch <= 1.0) and (ch * 100.0) or ch
+          src = "periph"
+        end
+      elseif batteryPeriph.getValue then
+        local ok1, val = pcall(batteryPeriph.getValue)
+        if ok1 and type(val) == "number" then
+          busV = math.abs(val)
+          src = "gauge"
+        end
+      end
+    end
+
+    -- 2. Try Signal Port analog comparator input (0..15) on Signal 4
+    if pct == nil then
+      local okAn, an = pcall(cee.getAnalogInput, BATTERY_PIN)
+      if okAn and type(an) == "number" and an > 0 then
+        pct = (an / 15.0) * 100.0
+        src = "analog"
+      end
+    end
+
+    -- 3. Fallback: estimate SOC from ElectroEnergetics Accumulator OCV curve!
+    --    V_oc(soc) = V_nom * (0.25 + log10(1000 * soc) / 4)
+    if pct == nil then
+      local okSV, sv = pcall(cee.getSignalVoltage, BATTERY_PIN)
+      local measV = (okSV and type(sv) == "number" and math.abs(sv) > 1.0) and math.abs(sv) or busV
+      if measV > 1.0 then
+        -- Detect nominal bank voltage (10V, 24V, 48V, 110V, 220V)
+        local vNom = 24.0
+        if measV <= 12.0 then vNom = 10.0
+        elseif measV <= 28.0 then vNom = 24.0
+        elseif measV <= 56.0 then vNom = 48.0
+        elseif measV <= 130.0 then vNom = 110.0
+        else vNom = 220.0 end
+        local ratio = measV / vNom
+        local soc = (10 ^ (4.0 * (ratio - 0.25))) / 1000.0
+        if soc < 0 then soc = 0 elseif soc > 1 then soc = 1 end
+        pct = soc * 100.0
+        src = "ocv"
+      else
+        pct = 0.0
+      end
+    end
+  else
+    pct = 100.0
+  end
+
+  if pct < 0 then pct = 0 elseif pct > 100 then pct = 100 end
+  if energyWh == nil then
+    energyWh = (pct / 100.0) * capWh
+  end
+
+  local flightSec = -1
+  if powerW > 0.25 then
+    flightSec = (energyWh * 3600.0) / powerW
+  end
+
+  return {
+    v         = math.floor(busV * 10) / 10,
+    w         = math.floor(powerW * 10) / 10,
+    a         = math.floor(currentA * 100) / 100,
+    pct       = math.floor(pct * 10) / 10,
+    wh        = math.floor(energyWh * 10) / 10,
+    flightSec = math.floor(flightSec),
+    src       = src,
+  }
 end
 
 -- ---------- Math ----------
@@ -233,11 +353,13 @@ local state = {
   ws           = nil,
   wsConnected  = false,
   wsErr        = nil,
-  mode         = "HOVER", -- "HOVER" | "ORBIT" | "LOCK" | "RTH" | "GOTO_LAND" | "LAND_SCAN" | "LAND" | "LANDED" | "SELF_RIGHT"
+  mode         = "HOVER", -- "HOVER" | "ORBIT" | "LOCK" | "PATROL_PLAYERS" | "CHASE_PLAYER" | "RTH" | "GOTO_LAND" | "LAND_SCAN" | "LAND" | "LANDED" | "SELF_RIGHT"
   prevMode     = "HOVER",
   homeX        = p0.x,
   homeY        = p0.y,
   homeZ        = p0.z,
+  patrolX      = p0.x,
+  patrolZ      = p0.z,
   curPos       = p0,
   vel          = { x = 0, y = 0, z = 0 },
   upY          = 1.0,
@@ -251,6 +373,8 @@ local state = {
   targetX      = p0.x,
   targetZ      = p0.z,
   lockId       = nil,
+  chasePlayer  = nil,
+  lastPlayerAt = -999,
   goalX        = p0.x,
   goalZ        = p0.z,
   targetY      = d0 and (p0.y - d0 + DEFAULT_AGL) or (p0.y + DEFAULT_AGL),
@@ -262,6 +386,7 @@ local state = {
   obstacleHold = 0,
   radarsFound  = #cachedRadars,
   radars       = {},
+  power        = readPowerStats(),
   scansSent    = 0,
   -- Turtle mode
   selfRightTicks = 0,
@@ -281,6 +406,7 @@ local state = {
 local function startLandSearch(px, pz)
   state.mode         = "LAND_SCAN"
   state.lockId       = nil
+  state.chasePlayer  = nil
   state.landOriginX  = px
   state.landOriginZ  = pz
   state.landCenterX  = px
@@ -306,27 +432,40 @@ local function handleCommand(cmd)
   end
 
   if act == "orbit" and cmd.x and cmd.z then
-    state.targetX = tonumber(cmd.x)
-    state.targetZ = tonumber(cmd.z)
-    state.lockId  = nil
-    state.orbitAngle = math.atan2(state.curPos.z - state.targetZ, state.curPos.x - state.targetX)
-    state.mode    = "ORBIT"
+    state.targetX     = tonumber(cmd.x)
+    state.targetZ     = tonumber(cmd.z)
+    state.lockId      = nil
+    state.chasePlayer = nil
+    state.orbitAngle  = math.atan2(state.curPos.z - state.targetZ, state.curPos.x - state.targetX)
+    state.mode        = "ORBIT"
     logLine(string.format("CMD ORBIT (%.1f, %.1f) alt=%.0f rad=%.0f", state.targetX, state.targetZ, state.targetAgl, state.orbitRadius))
   elseif act == "hover" and cmd.x and cmd.z then
-    state.targetX = tonumber(cmd.x)
-    state.targetZ = tonumber(cmd.z)
-    state.lockId  = nil
-    state.mode    = "HOVER"
+    state.targetX     = tonumber(cmd.x)
+    state.targetZ     = tonumber(cmd.z)
+    state.lockId      = nil
+    state.chasePlayer = nil
+    state.mode        = "HOVER"
     logLine(string.format("CMD HOVER (%.1f, %.1f) alt=%.0f", state.targetX, state.targetZ, state.targetAgl))
   elseif act == "lock" and cmd.id ~= nil then
-    state.lockId = tostring(cmd.id)
-    state.mode   = "LOCK"
+    state.lockId      = tostring(cmd.id)
+    state.chasePlayer = nil
+    state.mode        = "LOCK"
     logLine("CMD LOCK id=" .. state.lockId)
+  elseif act == "patrol_players" then
+    state.patrolX     = cmd.x and tonumber(cmd.x) or state.curPos.x
+    state.patrolZ     = cmd.z and tonumber(cmd.z) or state.curPos.z
+    state.targetX     = state.patrolX
+    state.targetZ     = state.patrolZ
+    state.lockId      = nil
+    state.chasePlayer = nil
+    state.mode        = "PATROL_PLAYERS"
+    logLine(string.format("CMD PATROL_PLAYERS center=(%.1f, %.1f) rad=%.0f", state.patrolX, state.patrolZ, state.orbitRadius))
   elseif act == "rth" then
-    state.targetX = state.homeX
-    state.targetZ = state.homeZ
-    state.lockId  = nil
-    state.mode    = "RTH"
+    state.targetX     = state.homeX
+    state.targetZ     = state.homeZ
+    state.lockId      = nil
+    state.chasePlayer = nil
+    state.mode        = "RTH"
     logLine("CMD RTH")
   elseif act == "land" then
     if state.mode ~= "LANDED" then
@@ -336,11 +475,12 @@ local function handleCommand(cmd)
   elseif act == "land_now" then
     if state.mode ~= "LANDED" then
       state.lockId      = nil
+      state.chasePlayer = nil
       state.goalX       = state.curPos.x
       state.goalZ       = state.curPos.z
       state.targetX     = state.curPos.x
       state.targetZ     = state.curPos.z
-      state.landGroundY = nil -- skip uneven re-scan check for forced instant landing!
+      state.landGroundY = nil
       state.mode        = "LAND"
       logLine("CMD LAND_NOW (instant)")
     end
@@ -348,6 +488,7 @@ local function handleCommand(cmd)
     state.targetX     = tonumber(cmd.x)
     state.targetZ     = tonumber(cmd.z)
     state.lockId      = nil
+    state.chasePlayer = nil
     state.landGroundY = nil
     state.mode        = "GOTO_LAND"
     logLine(string.format("CMD GOTO_LAND (%.1f, %.1f) alt=%.0f", state.targetX, state.targetZ, state.targetAgl))
@@ -361,7 +502,7 @@ local function handleCommand(cmd)
       logLine("CMD TAKEOFF")
     end
   elseif act == "set_params" then
-    -- already applied alt & radius above
+    -- already applied alt & radius
   end
 end
 
@@ -379,9 +520,9 @@ local function wsSendJson(tbl)
   return true
 end
 
-logLine(string.format("=== SHARK UAV v1 | mass=%.2f | radars=%d | WS=%s ===",
-  st0.mass, #cachedRadars, WS_URL))
-logLine("tick dt mode | pos(x,y,z) | spd tilt upY | agl fDist | hErr | aLocX aLocZ | scans ws")
+logLine(string.format("=== SHARK UAV v2 | mass=%.2f | radars=%d | rays=%d | WS=%s ===",
+  st0.mass, #cachedRadars, LIDAR_SCAN_RAYS, WS_URL))
+logLine("tick dt mode | pos(x,y,z) | spd tilt upY | agl fDist | hErr | aLocX aLocZ | scans V pct")
 
 -- ---------- Coroutine 1: WebSocket Receiver & Auto-Reconnect ----------
 local function wsLoop()
@@ -413,7 +554,7 @@ local function wsLoop()
   end
 end
 
--- ---------- Coroutine 2: Max-Range (64m) Dual-Lidar Terrain Texture Scanner ----------
+-- ---------- Coroutine 2: MAX-SPEC (64m, 90deg, 4096-ray) Dual-Lidar Scanner ----------
 local function lidarScanLoop()
   local useFront = false
   while state.running do
@@ -434,7 +575,6 @@ local function lidarScanLoop()
           ownShip    = false,
         })
         if ok and type(hits) == "table" and #hits > 0 then
-          -- Deduplicate per (bx, bz), keeping highest surface block
           local byCol = {}
           local pts = {}
           for i = 1, #hits do
@@ -453,33 +593,43 @@ local function lidarScanLoop()
           for _, v in pairs(byCol) do
             pts[#pts + 1] = v
           end
-          if #pts > 0 then
-            if wsSendJson({ type = "lidar", pts = pts }) then
-              state.scansSent = state.scansSent + 1
-            end
+          -- Stream in chunks of 1400 cells so even 4096-ray scans stay well under WS frame limits
+          local CHUNK = 1400
+          for i = 1, #pts, CHUNK do
+            local slice = {}
+            local last = math.min(#pts, i + CHUNK - 1)
+            for j = i, last do slice[#slice + 1] = pts[j] end
+            wsSendJson({ type = "lidar", pts = slice })
           end
+          state.scansSent = state.scansSent + 1
         end
       end
-      sleep(0.40)
+      sleep(0.15)
     else
-      sleep(0.50)
+      sleep(0.40)
     end
   end
 end
 
--- ---------- Coroutine 3: Fast AGL, Obstacle Avoidance, Radar Feed & Telemetry ----------
+-- ---------- Coroutine 3: AGL, Obstacle Avoidance, Radars, Battery & Telemetry ----------
 local function sensorLoop()
   while state.running do
     local pos = state.curPos
+    local now = os.clock()
 
-    -- Bottom Lidar AGL raycast (max 64m range!)
+    -- Bottom Lidar AGL raycast (64m max)
     if state.upY > 0.72 then
       local d = readLidarRay(lidarDown)
       if d and d > 0.1 then
         state.agl = d
-        if state.mode == "HOVER" or state.mode == "ORBIT" or state.mode == "LOCK" or state.mode == "RTH" or state.mode == "GOTO_LAND" then
+        if state.mode == "HOVER" or state.mode == "ORBIT" or state.mode == "LOCK"
+           or state.mode == "PATROL_PLAYERS" or state.mode == "CHASE_PLAYER"
+           or state.mode == "RTH" or state.mode == "GOTO_LAND" then
           local groundY  = pos.y - d * state.upY
           local desiredY = groundY + state.targetAgl
+          if state.mode == "CHASE_PLAYER" and state.chasePlayer then
+            desiredY = math.max(desiredY, state.chasePlayer.y + state.targetAgl)
+          end
           if d < (state.targetAgl - 3.0) then
             state.targetY = math.max(state.targetY, desiredY)
           else
@@ -493,7 +643,7 @@ local function sensorLoop()
     end
 
     -- Front Lidar obstacle avoidance
-    if state.mode == "HOVER" or state.mode == "ORBIT" or state.mode == "LOCK" or state.mode == "RTH" or state.mode == "GOTO_LAND" or state.mode == "LAND_SCAN" then
+    if state.mode ~= "LAND" and state.mode ~= "LANDED" and state.mode ~= "SELF_RIGHT" then
       if state.upY > 0.70 then
         local fd = readLidarRay(lidarFront)
         state.frontDist = fd
@@ -505,9 +655,10 @@ local function sensorLoop()
       end
     end
 
-    -- Dual Aviation Radars (all targets, deduplicated by id)
+    -- Dual Aviation Radars
     local allRadars = {}
     local seenIds = {}
+    local nearestPlayer = nil
     for _, radar in ipairs(cachedRadars) do
       local ok, tracks = pcall(radar.getTracks)
       if ok and type(tracks) == "table" then
@@ -522,11 +673,12 @@ local function sensorLoop()
               local dx = tx - pos.x
               local dy = ty - pos.y
               local dz = tz - pos.z
+              local dist = math.sqrt(dx*dx + dy*dy + dz*dz)
               local cat = string.upper(tostring(t.category or "OTHER"))
               if string.lower(tostring(t.entityType or "")) == "minecraft:player" then
                 cat = "PLAYER"
               end
-              allRadars[#allRadars + 1] = {
+              local rec = {
                 id   = tid,
                 cat  = cat,
                 x    = math.floor(tx * 10) / 10,
@@ -534,8 +686,12 @@ local function sensorLoop()
                 z    = math.floor(tz * 10) / 10,
                 vx   = t.velocity and (math.floor((t.velocity.x or 0) * 10) / 10) or 0,
                 vz   = t.velocity and (math.floor((t.velocity.z or 0) * 10) / 10) or 0,
-                dist = math.floor(math.sqrt(dx*dx + dy*dy + dz*dz) * 10) / 10,
+                dist = math.floor(dist * 10) / 10,
               }
+              allRadars[#allRadars + 1] = rec
+              if cat == "PLAYER" and (not nearestPlayer or dist < nearestPlayer.dist) then
+                nearestPlayer = rec
+              end
             end
           end
         end
@@ -544,8 +700,23 @@ local function sensorLoop()
     table.sort(allRadars, function(a, b) return a.dist < b.dist end)
     state.radars = allRadars
 
-    -- If LOCK mode, update targetX/targetZ from locked radar track
-    if state.mode == "LOCK" and state.lockId then
+    -- Remote Player Patrol Mode logic
+    if state.mode == "PATROL_PLAYERS" or state.mode == "CHASE_PLAYER" then
+      if nearestPlayer then
+        state.chasePlayer  = nearestPlayer
+        state.lastPlayerAt = now
+        state.targetX      = nearestPlayer.x
+        state.targetZ      = nearestPlayer.z
+        state.lockId       = nearestPlayer.id
+        state.mode         = "CHASE_PLAYER"
+      elseif state.mode == "CHASE_PLAYER" and (now - state.lastPlayerAt) > LOST_TIMEOUT then
+        state.chasePlayer = nil
+        state.lockId      = nil
+        state.targetX     = state.patrolX
+        state.targetZ     = state.patrolZ
+        state.mode        = "PATROL_PLAYERS"
+      end
+    elseif state.mode == "LOCK" and state.lockId then
       for _, r in ipairs(allRadars) do
         if r.id == state.lockId then
           state.targetX = r.x
@@ -554,6 +725,9 @@ local function sensorLoop()
         end
       end
     end
+
+    -- Read Battery / Electrical Telemetry (Signal 4 + cee)
+    state.power = readPowerStats()
 
     -- Send telemetry to SHARK Web GCS (5 Hz)
     if state.wsConnected then
@@ -577,6 +751,7 @@ local function sensorLoop()
           radius = state.orbitRadius,
           lockId = state.lockId,
         },
+        power  = state.power,
         radars = allRadars,
       })
     end
@@ -633,7 +808,6 @@ local function flightLoop()
     state.rollDeg   = math.deg(math.asin(clamp(rightW.y, -1, 1)))
     state.curYaw    = getYaw(noseWorld)
 
-    -- Standby when landed (thrusters off, WebSocket stays online for remote Takeoff!)
     if state.mode == "LANDED" then
       pcall(thrusters.release)
       sleep(0.15)
@@ -641,7 +815,7 @@ local function flightLoop()
     end
 
     -- ========================================================================
-    -- TURTLE MODE ("НЕВАЛЯШКА"): Shortest-3D-axis self-righting
+    -- TURTLE MODE ("НЕВАЛЯШКА")
     -- ========================================================================
     if state.mode ~= "SELF_RIGHT" and upWorld.y < -0.10 then
       state.prevMode       = state.mode
@@ -697,20 +871,22 @@ local function flightLoop()
     end
 
     -- ========================================================================
-    -- NAVIGATION MODES: HOVER / ORBIT / LOCK / RTH / LAND_SCAN / LAND
+    -- NAVIGATION MODES
     -- ========================================================================
     if state.obstacleHold > 0 then
       state.obstacleHold = state.obstacleHold - 1
     end
 
     local maxSpd = TRANSIT_SPEED
+    local isPointHover = false
 
     if state.mode == "HOVER" or state.mode == "RTH" then
       state.goalX = state.targetX
       state.goalZ = state.targetZ
+      isPointHover = true
       local dx = state.goalX - pos.x
       local dz = state.goalZ - pos.z
-      if dx*dx + dz*dz > 4.0 then
+      if dx*dx + dz*dz > 16.0 then
         state.targetYaw = math.atan2(-dz, dx)
       end
       maxSpd = TRANSIT_SPEED
@@ -718,27 +894,48 @@ local function flightLoop()
     elseif state.mode == "GOTO_LAND" then
       state.goalX = state.targetX
       state.goalZ = state.targetZ
+      isPointHover = true
       local dx = state.goalX - pos.x
       local dz = state.goalZ - pos.z
       local d2 = dx*dx + dz*dz
-      if d2 > 4.0 then
+      if d2 > 9.0 then
         state.targetYaw = math.atan2(-dz, dx)
       end
       maxSpd = TRANSIT_SPEED
-      -- Arrived over target coordinates -> immediately start instant landing!
-      if d2 < 3.5 and state.speed < 2.2 then
+      if d2 < 3.5 and state.speed < 2.0 then
         state.landGroundY = nil
         state.mode = "LAND"
         logLine(string.format("GOTO_LAND arrived at (%.1f, %.1f) -> LAND", pos.x, pos.z))
       end
 
-    elseif state.mode == "ORBIT" or state.mode == "LOCK" then
-      local dxC = pos.x - state.targetX
-      local dzC = pos.z - state.targetZ
+    elseif state.mode == "CHASE_PLAYER" and state.chasePlayer then
+      local pl = state.chasePlayer
+      local dx = pl.x - pos.x
+      local dz = pl.z - pos.z
+      local hDist = math.sqrt(dx*dx + dz*dz)
+      if hDist > 0.8 then
+        state.targetYaw = math.atan2(-dz, dx)
+      end
+      if hDist > STANDOFF_DIST then
+        local ratio = (hDist - STANDOFF_DIST) / hDist
+        state.goalX = pos.x + dx * ratio
+        state.goalZ = pos.z + dz * ratio
+      else
+        state.goalX = pos.x
+        state.goalZ = pos.z
+        isPointHover = true
+      end
+      maxSpd = TRANSIT_SPEED
+
+    elseif state.mode == "ORBIT" or state.mode == "LOCK" or state.mode == "PATROL_PLAYERS" then
+      local cx = (state.mode == "PATROL_PLAYERS") and state.patrolX or state.targetX
+      local cz = (state.mode == "PATROL_PLAYERS") and state.patrolZ or state.targetZ
+      local dxC = pos.x - cx
+      local dzC = pos.z - cz
       local distC = math.sqrt(dxC*dxC + dzC*dzC)
+      local spdC = (state.mode == "PATROL_PLAYERS") and PATROL_SPEED or ORBIT_SPEED
 
       if distC > state.orbitRadius + 10.0 then
-        -- High-speed transit to orbit perimeter (25 m/s)
         local ratio = (distC - state.orbitRadius) / distC
         state.goalX = pos.x - dxC * ratio
         state.goalZ = pos.z - dzC * ratio
@@ -746,23 +943,23 @@ local function flightLoop()
         state.targetYaw = math.atan2(-(state.goalZ - pos.z), state.goalX - pos.x)
         maxSpd = TRANSIT_SPEED
       else
-        -- Smooth SHARK recon orbit around (targetX, targetZ)
-        local angSpeed = ORBIT_SPEED / math.max(6.0, state.orbitRadius)
+        local angSpeed = spdC / math.max(6.0, state.orbitRadius)
         state.orbitAngle = state.orbitAngle + angSpeed * dt
-        state.goalX = state.targetX + math.cos(state.orbitAngle) * state.orbitRadius
-        state.goalZ = state.targetZ + math.sin(state.orbitAngle) * state.orbitRadius
+        state.goalX = cx + math.cos(state.orbitAngle) * state.orbitRadius
+        state.goalZ = cz + math.sin(state.orbitAngle) * state.orbitRadius
         local gdx = state.goalX - pos.x
         local gdz = state.goalZ - pos.z
         if gdx*gdx + gdz*gdz > 1.5 then
           state.targetYaw = math.atan2(-gdz, gdx)
         end
-        maxSpd = ORBIT_SPEED
+        maxSpd = spdC
       end
 
     elseif state.mode == "LAND_SCAN" then
       local off = PROBE_OFFSETS[state.landProbeIdx]
       state.goalX = state.landCenterX + off[1]
       state.goalZ = state.landCenterZ + off[2]
+      isPointHover = true
       maxSpd = 4.5
 
       local pdx = state.goalX - pos.x
@@ -804,6 +1001,7 @@ local function flightLoop()
       end
 
     elseif state.mode == "LAND" then
+      isPointHover = true
       maxSpd = 2.0
       if state.agl and state.landGroundY and upWorld.y > 0.94 then
         local curGroundY = pos.y - state.agl
@@ -813,20 +1011,29 @@ local function flightLoop()
       end
     end
 
-    -- Smooth sqrt braking curve
+    -- Smooth braking curve + Rock-Solid Precision Hover Deadband
     local errX = state.goalX - pos.x
     local errY = state.targetY - pos.y
     local errZ = state.goalZ - pos.z
     local hErr = math.sqrt(errX*errX + errZ*errZ)
 
+    local inPrecisionHover = isPointHover and (hErr < 2.8)
+    local hoverLocked      = isPointHover and (hErr < 0.65) and (state.speed < 0.35)
+
     local desVx, desVz = 0, 0
-    if state.obstacleHold == 0 and hErr > 0.30 then
-      local desSpd = math.min(maxSpd, math.sqrt(2.0 * BRAKE_DECEL * hErr))
-      if hErr < 2.0 then
-        desSpd = math.min(desSpd, hErr * 0.6)
+    if state.obstacleHold == 0 and not hoverLocked then
+      if inPrecisionHover then
+        local effErr = math.max(0.0, hErr - 0.20)
+        local desSpd = effErr * 0.42
+        if hErr > 1e-4 then
+          desVx = (errX / hErr) * desSpd
+          desVz = (errZ / hErr) * desSpd
+        end
+      elseif hErr > 0.30 then
+        local desSpd = math.min(maxSpd, math.sqrt(2.0 * BRAKE_DECEL * hErr))
+        desVx = (errX / hErr) * desSpd
+        desVz = (errZ / hErr) * desSpd
       end
-      desVx = (errX / hErr) * desSpd
-      desVz = (errZ / hErr) * desSpd
     end
 
     -- Vertical Control
@@ -856,16 +1063,21 @@ local function flightLoop()
     local curVZ = vx    * zHoriz.x + vz    * zHoriz.z
     local aLocZ = clamp((desVZ - curVZ) * KV_Z, -MAX_Z_A, MAX_Z_A)
 
-    local chaseBlend = clamp((hErr - 3.0) / 8.0, 0.0, 1.0)
+    local chaseBlend  = clamp((hErr - 3.0) / 8.0, 0.0, 1.0)
     local curMaxTiltA = MAX_TILT_HOVER + (MAX_TILT_CHASE - MAX_TILT_HOVER) * chaseBlend
+    local curKvX      = inPrecisionHover and KV_X_HOVER or KV_X
     if state.obstacleHold > 0 then
       curMaxTiltA = MAX_TILT_CHASE
+      curKvX      = KV_X
     end
 
     local desVX = desVx * xHoriz.x + desVz * xHoriz.z
     local curVX = vx    * xHoriz.x + vz    * xHoriz.z
-    local rawALocX = clamp((desVX - curVX) * KV_X, -curMaxTiltA, curMaxTiltA)
-    smoothALocX = smoothALocX * 0.15 + rawALocX * 0.85
+    local rawALocX = 0.0
+    if not hoverLocked then
+      rawALocX = clamp((desVX - curVX) * curKvX, -curMaxTiltA, curMaxTiltA)
+    end
+    smoothALocX = hoverLocked and (smoothALocX * 0.4) or (smoothALocX * 0.15 + rawALocX * 0.85)
     local aLocX = smoothALocX
 
     local desiredUp = normalize({
@@ -890,32 +1102,31 @@ local function flightLoop()
     pcall(thrusters.setAll, solveNozzles(0.0, fLocY, fLocZ, tLoc.x, tLoc.y, tLoc.z))
 
     if tick <= MAX_LOG_TICKS then
+      local pw = state.power or {}
       logLine(string.format(
-        "%03d %.2f %-6s | %.1f %.1f %.1f | %.1f %.1f %+.2f | %s %s | %.1f | %+.2f %+.2f | %d %s",
+        "%04d %.2f %-6s | %.1f %.1f %.1f | %.1f %.1f %+.2f | %s %s | %.1f | %+.2f %+.2f | %d %.1f %.0f%%",
         tick, dt, state.mode:sub(1, 6),
         pos.x, pos.y, pos.z,
         state.speed, state.tiltDeg, upWorld.y,
         state.agl and string.format("%.1f", state.agl) or "-",
         state.frontDist and string.format("%.1f", state.frontDist) or "-",
         hErr, aLocX, aLocZ,
-        state.scansSent, state.wsConnected and "OK" or "NO"
+        state.scansSent, pw.v or 0, pw.pct or 0
       ))
       if tick % 10 == 0 and logFile then logFile.flush() end
     end
 
     if tick % 10 == 0 then
+      local pw = state.power or {}
       term.clear()
       term.setCursorPos(1, 1)
-      print("=== SHARK UAV v1 (WEB GCS) ===")
-      print(("WS: %-7s | Scans: %d | R:%d"):format(
-        state.wsConnected and "ONLINE" or "OFFLINE", state.scansSent, state.radarsFound))
-      if not state.wsConnected and state.wsErr then
-        print("WS Err: " .. state.wsErr:sub(1, 38))
-      end
-      print(("Mode: %-9s | Spd: %.1f | Tilt: %.0f"):format(state.mode, state.speed, state.tiltDeg))
+      print("=== SHARK UAV v2 (MAX 4096-RAY) ===")
+      print(("WS:%-3s | Scans:%d | Bat:%.0f%% (%.1fV)"):format(
+        state.wsConnected and "OK" or "NO", state.scansSent, pw.pct or 0, pw.v or 0))
+      print(("Mode: %-12s | Spd: %.1f"):format(state.mode, state.speed))
       print(("AGL: %.1fm / %.0fm | Radars: %d"):format(state.agl or 0, state.targetAgl, #state.radars))
       print(("Pos: %.0f, %.0f, %.0f"):format(pos.x, pos.y, pos.z))
-      print("[L]FlatLand [H]RTH [X]EmergencyOff")
+      print("[L]Land [H]RTH [X]EmergencyOff")
     end
 
     ::continue_loop::

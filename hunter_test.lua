@@ -24,7 +24,7 @@ local TARGET_AGL      = 10.0  -- cruise/follow height above ground/player
 local PATROL_RADIUS   = 25.0  -- patrol circle radius around takeoff (blocks)
 local PATROL_SPEED    = 8.0   -- patrol cruise speed (m/s)
 local CHASE_SPEED     = 25.0  -- high-speed pursuit (25 m/s!)
-local BRAKE_DECEL     = 4.2   -- strong sqrt braking decel from 25 m/s
+local BRAKE_DECEL     = 6.0   -- strong sqrt braking decel (lets it hit 20-25 m/s fast!)
 local STANDOFF_DIST   = 5.0   -- horizontal standoff distance from player
 local LOST_TIMEOUT    = 5.0   -- seconds without radar lock before resuming patrol
 local DRONE_MARGIN    = 4.5   -- vertical clearance margin for drone body size
@@ -38,21 +38,21 @@ local LAND_SCAN_AGL   = 6.5   -- altitude while scanning for a flat spot
 local LAND_PATCH_R    = 2.2   -- check center + 4 corners (+-2.2 blocks)
 local LAND_FLAT_MAX   = 0.55  -- max height spread (blocks) to count as flat!
 
--- Attitude PID (calibrated for pure 10 Hz)
-local KP_TILT    = 58.0
-local KD_TILT    = 32.0
-local KP_YAW     = 20.0
-local KD_YAW     = 16.0
-local MAX_TORQUE = 32.0
+-- Attitude PID (razor-sharp damping for 25 m/s turns)
+local KP_TILT    = 65.0
+local KD_TILT    = 38.0
+local KP_YAW     = 22.0
+local KD_YAW     = 18.0
+local MAX_TORQUE = 36.0
 
--- Altitude & Horizontal Velocity PID
+-- Altitude & Horizontal Velocity PID (zero phase-lag -> no rocking at 25 m/s!)
 local KP_ALT         = 1.4
 local KD_ALT         = 2.2
 local KI_ALT         = 0.30
-local KV_Z           = 2.6
-local KV_X           = 1.15
+local KV_Z           = 2.4
+local KV_X           = 0.72  -- overdamped, zero pitch rocking even at 25 m/s!
 local MAX_TILT_HOVER = 1.4
-local MAX_TILT_CHASE = 7.5   -- ~34 deg forward lean for 25 m/s sprint!
+local MAX_TILT_CHASE = 7.0   -- ~32 deg forward lean for 25 m/s sprint!
 local MAX_Z_A        = 10.0
 
 -- ---------- API Check ----------
@@ -281,7 +281,7 @@ local function startLandSearch(px, pz)
   state.goalZ        = pz
 end
 
-logLine(string.format("=== HUNTER LOG v8 (25 m/s + Turtle + FlatLand) | mass=%.2f | radars=%d | targetY=%.2f ===",
+logLine(string.format("=== HUNTER LOG v9 (25 m/s Zero-Lag Smooth) | mass=%.2f | radars=%d | targetY=%.2f ===",
   st0.mass, #cachedRadars, state.targetY))
 logLine("tick dt mode | pos(x,y,z) | vel(x,y,z) spd | tilt upY | agl fDist obs | hErr desSpd | aLocX aLocZ | fLocY fLocZ | tx ty tz | plDist")
 
@@ -654,7 +654,8 @@ local function flightLoop()
     local desVX = desVx * xHoriz.x + desVz * xHoriz.z
     local curVX = vx    * xHoriz.x + vz    * xHoriz.z
     local rawALocX = clamp((desVX - curVX) * KV_X, -curMaxTiltA, curMaxTiltA)
-    smoothALocX = smoothALocX * 0.6 + rawALocX * 0.4
+    -- Minimal lag (0.15) so pitch never oscillates 30d <-> 0d at 25 m/s
+    smoothALocX = smoothALocX * 0.15 + rawALocX * 0.85
     local aLocX = smoothALocX
 
     local desiredUp = normalize({
@@ -705,7 +706,7 @@ local function flightLoop()
     if tick % 10 == 0 then
       term.clear()
       term.setCursorPos(1, 1)
-      print("=== HUNTER UAV v8 (25 m/s TURBO) ===")
+      print("=== HUNTER UAV v9 (25 m/s SMOOTH) ===")
       print(("Mode: %-9s | Spd: %.1f | Tilt: %.0f"):format(state.mode, state.speed, state.tiltDeg))
       print(("AGL: %s / %.0fm | Front: %s"):format(
         state.agl and string.format("%.1fm", state.agl) or "---",

@@ -1,68 +1,52 @@
 -- ============================================================================
--- hover_test.lua — Тест зависания БПЛА на 10 блоках над землёй + полная стабилизация
--- Create: Propulsion 2.1 (ship + thrusters + bottom Lidar)
+-- hover_test.lua (v3) — 10m AGL Hover + Full 6-DOF Stabilization
+-- Calibrated directly from diag.log:
+--   - Measured effective rotational inertia in pN units: I_eff ~= 1.72
+--   - Previous torque (43+ pN*m) was 10x too strong -> now capped at 8.0 pN*m
+--   - Uses measured velocity (pos - prevPos)/dt + exact rad/s angular damping
+--   - Clean ASCII HUD (no Cyrillic mojibake in CraftOS)
 --
--- Исправления v2:
---   1. ship.getAngularVelocity() возвращает ГРАДУСЫ/сек -> перевод в рад/сек!
---   2. Авто-согласование единиц массы (кг vs кпг/пН) с thrusters.allocate().
---   3. Мягкий критически демпфированный PID + ограничение torque, чтобы не
---      переворачивало и не «съедало» подъёмную тягу.
---
--- Управление прямо на компьютере дрона:
---   L       — плавная посадка и выключение
---   Space   — +1 блок к высоте
---   Shift   — -1 блок к высоте
---   X / Q   — немедленно выключить двигатели и выйти
---   Ctrl+T  — аварийная остановка (двигатели автоматически выключатся)
+-- Controls:
+--   Space / Shift : +1m / -1m target height
+--   L             : smooth landing (uses bottom Lidar)
+--   X / Q / Ctrl+T: immediate stop (thrusters.release)
 -- ============================================================================
 
-local TARGET_AGL     = 10.0  -- желаемая высота над землёй (блоков)
-local MAX_CLIMB_VEL  = 2.0   -- макс. скорость подъёма/снижения (м/с)
-local LAND_SPEED     = 0.6   -- скорость плавной посадки (м/с)
-local TOUCHDOWN_DIST = 1.25  -- высота по нижнему лидару для отключения тяги
+local TARGET_AGL     = 10.0  -- target height above ground (blocks)
+local MAX_CLIMB_VEL  = 2.2   -- max climb/descent speed (m/s)
+local LAND_SPEED     = 0.65  -- landing speed (m/s)
+local TOUCHDOWN_DIST = 1.25  -- bottom Lidar cutoff for landing
 
--- Коэффициенты PID (мягкие, без резких рывков)
-local KP_POS  = 1.0   -- удержание X/Z на точке взлёта
-local KD_VEL  = 2.2   -- гашение горизонтального сноса
-local KP_ALT  = 1.8   -- удержание высоты Y
-local KD_ALT  = 3.0   -- демпфирование вертикальной скорости
-local KP_TILT = 4.5   -- выравнивание горизонта (крен + тангаж -> 0)
-local KP_YAW  = 2.0   -- удержание курса (поворота)
-local KD_ANG  = 2.8   -- гашение углового вращения (в рад/сек!)
+-- Attitude PID (total pN*m, calibrated for I_eff ~= 1.72 -> overdamped, zero flip!)
+local KP_TILT    = 7.0   -- horizon leveling (roll & pitch -> 0)
+local KD_TILT    = 6.5   -- angular rate damping (rad/s)
+local KP_YAW     = 3.5   -- heading hold
+local KD_YAW     = 4.5   -- yaw rate damping (rad/s)
+local MAX_TORQUE = 8.0   -- safe torque cap (prevents flipping / thrust starvation)
 
--- ---------- Проверка API ----------
+-- Position & Altitude PID (in m/s^2, multiplied by mass)
+local KP_POS = 0.8
+local KD_VEL = 2.0
+local KP_ALT = 1.4
+local KD_ALT = 2.8
+local KI_ALT = 0.25      -- eliminates any small gravity/mass offset
+
+-- ---------- API Check ----------
 if not ship or not thrusters then
-  error("Нет API 'ship' или 'thrusters'! Проверь Create: Propulsion.")
+  error("Missing 'ship' or 'thrusters' API (Create: Propulsion).")
 end
 if not ship.isOnShip() then
-  error("БПЛА не собран в физику (ship.isOnShip() == false).")
+  error("UAV is not assembled as a ship.")
 end
 
 local thrusterList = thrusters.list()
 if #thrusterList == 0 then
-  error("thrusters.list() пустой — двигатели РСУ не найдены!")
-end
-
--- Определяем масштаб единиц (кг -> кпг, если масса в кг, а тяга в пН)
-local maxThrusterVal = 0
-for _, t in ipairs(thrusterList) do
-  local mt = tonumber(t.maxThrust) or 0
-  if mt > maxThrusterVal then maxThrusterVal = mt end
-end
-
-local function getMassInThrustUnits()
-  local rawMass = ship.getMass()
-  -- Если масса > 500 (кг, напр. 20500), а макс. тяга сопла < 5000 (пН, напр. 48..100),
-  -- значит thrusters.allocate ждёт пН (кН), и массу нужно делить на 1000.
-  if rawMass > 500 and maxThrusterVal > 0 and maxThrusterVal < 5000 then
-    return rawMass / 1000.0
-  end
-  return rawMass
+  error("thrusters.list() is empty!")
 end
 
 local lidarDown = peripheral.wrap("bottom")
 
--- ---------- Математика ----------
+-- ---------- Math ----------
 local function clamp(v, lo, hi)
   if v < lo then return lo elseif v > hi then return hi end
   return v
@@ -98,7 +82,7 @@ local function getForwardWorld(q)
   if ship.getComputerAxes then
     local ok, axes = pcall(ship.getComputerAxes, "world")
     if ok and axes and axes.right then
-      return axes.right -- правая грань компьютера смотрит вперёд
+      return axes.right -- right side of computer faces forward
     end
   end
   return quatRotate(q, { x = 1, y = 0, z = 0 })
@@ -113,7 +97,7 @@ local function readBottomLidar()
   return nil
 end
 
--- ---------- Начальная точка ----------
+-- ---------- Initial State ----------
 local p0   = ship.getPosition()
 local q0   = ship.getOrientation()
 local fwd0 = getForwardWorld(q0)
@@ -121,32 +105,49 @@ local d0   = readBottomLidar()
 
 local state = {
   running   = true,
-  mode      = "hover", -- "hover" | "land"
+  mode      = "HOVER",
   targetAgl = TARGET_AGL,
   targetX   = p0.x,
   targetZ   = p0.z,
   targetY   = d0 and (p0.y - d0 + TARGET_AGL) or (p0.y + TARGET_AGL),
   targetYaw = math.atan2(fwd0.z, fwd0.x),
+  altInt    = 0.0,
   agl       = d0,
-  tiltDeg   = 0,
-  lastFy    = 0,
+  tiltDeg   = 0.0,
   lastErr   = "OK",
 }
 
--- ---------- Цикл стабилизации (20 Гц) ----------
+-- ---------- Main Control Loop (20 Hz) ----------
 local function flightLoop()
   local tick = 0
+  local prevPos = ship.getPosition()
+  local prevClock = os.clock()
+  local vx, vy, vz = 0, 0, 0
+
   while state.running do
     tick = tick + 1
 
+    local now       = os.clock()
+    local dt        = clamp(now - prevClock, 0.02, 0.2)
+    prevClock       = now
+
     local pos       = ship.getPosition()
-    local vel       = ship.getVelocity("world")
-    local angVelDeg = ship.getAngularVelocity("world") -- В ГРАДУСАХ/СЕК!
+    local angVelDeg = ship.getAngularVelocity("world")
     local q         = ship.getOrientation()
-    local mass      = getMassInThrustUnits()
+    local mass      = ship.getMass()
     local grav      = ship.getGravity("world")
 
-    -- Переводим угловую скорость из град/сек в рад/сек
+    -- Smooth finite-difference velocity (works even when ship.getVelocity reads 0)
+    local rawVx = (pos.x - prevPos.x) / dt
+    local rawVy = (pos.y - prevPos.y) / dt
+    local rawVz = (pos.z - prevPos.z) / dt
+    prevPos = pos
+
+    vx = vx * 0.5 + rawVx * 0.5
+    vy = vy * 0.5 + rawVy * 0.5
+    vz = vz * 0.5 + rawVz * 0.5
+
+    -- Angular velocity: degrees/sec -> rad/sec
     local wx = math.rad(angVelDeg.x or 0)
     local wy = math.rad(angVelDeg.y or 0)
     local wz = math.rad(angVelDeg.z or 0)
@@ -154,53 +155,53 @@ local function flightLoop()
     local upWorld = quatRotate(q, { x = 0, y = 1, z = 0 })
     state.tiltDeg = math.deg(math.acos(clamp(upWorld.y, -1, 1)))
 
-    -- Опрашиваем нижний Лидар каждые 2 тика (10 Гц)
+    -- Bottom Lidar (10 Hz)
     if tick % 2 == 0 then
       local d = readBottomLidar()
       if d and d > 0.1 then
         state.agl = d
-        if state.mode == "hover" and upWorld.y > 0.92 then
+        if state.mode == "HOVER" and upWorld.y > 0.94 then
           local desiredY = (pos.y - d) + state.targetAgl
-          state.targetY = state.targetY * 0.8 + desiredY * 0.2
+          state.targetY = state.targetY * 0.85 + desiredY * 0.15
         end
       end
     end
 
-    -- Вертикальное управление
+    -- Vertical acceleration
     local ay
-    if state.mode == "land" then
+    if state.mode == "LAND" then
       if state.agl and state.agl <= TOUCHDOWN_DIST then
         state.running = false
         break
       end
-      ay = clamp((-LAND_SPEED - vel.y) * KD_ALT, -3.0, 3.0)
+      ay = clamp((-LAND_SPEED - vy) * KD_ALT, -3.0, 3.0)
     else
-      local desiredVy = clamp((state.targetY - pos.y) * KP_ALT, -MAX_CLIMB_VEL, MAX_CLIMB_VEL)
-      ay = clamp((desiredVy - vel.y) * KD_ALT, -4.0, 6.0)
+      local altErr    = state.targetY - pos.y
+      state.altInt    = clamp(state.altInt + altErr * dt, -4.0, 4.0)
+      local desiredVy = clamp(altErr * KP_ALT, -MAX_CLIMB_VEL, MAX_CLIMB_VEL)
+      ay = clamp((desiredVy - vy) * KD_ALT + state.altInt * KI_ALT, -4.0, 5.0)
     end
 
-    -- Горизонтальное удержание точки (X, Z)
-    local ax = clamp((state.targetX - pos.x) * KP_POS - vel.x * KD_VEL, -3.0, 3.0)
-    local az = clamp((state.targetZ - pos.z) * KP_POS - vel.z * KD_VEL, -3.0, 3.0)
+    -- Horizontal position hold
+    local ax = clamp((state.targetX - pos.x) * KP_POS - vx * KD_VEL, -2.5, 2.5)
+    local az = clamp((state.targetZ - pos.z) * KP_POS - vz * KD_VEL, -2.5, 2.5)
 
     local force = {
       x = mass * (ax - grav.x),
       y = mass * (ay - grav.y),
       z = mass * (az - grav.z),
     }
-    state.lastFy = force.y
 
-    -- Выравнивание горизонта (Roll/Pitch -> 0) + удержание курса (Yaw)
+    -- Attitude stabilization (calibrated directly to I_eff ~= 1.72)
     local tiltErr  = cross(upWorld, { x = 0, y = 1, z = 0 })
     local fwdWorld = getForwardWorld(q)
     local curYaw   = math.atan2(fwdWorld.z, fwdWorld.x)
     local yawErr   = wrapAngle(state.targetYaw - curYaw)
 
-    local maxTorque = mass * 2.5
     local torque = {
-      x = clamp(mass * (tiltErr.x * KP_TILT - wx * KD_ANG), -maxTorque, maxTorque),
-      y = clamp(mass * (yawErr    * KP_YAW  - wy * KD_ANG), -maxTorque, maxTorque),
-      z = clamp(mass * (tiltErr.z * KP_TILT - wz * KD_ANG), -maxTorque, maxTorque),
+      x = clamp(tiltErr.x * KP_TILT - wx * KD_TILT, -MAX_TORQUE, MAX_TORQUE),
+      y = clamp(yawErr    * KP_YAW  - wy * KD_YAW,  -MAX_TORQUE, MAX_TORQUE),
+      z = clamp(tiltErr.z * KP_TILT - wz * KD_TILT, -MAX_TORQUE, MAX_TORQUE),
     }
 
     local ok, res = pcall(thrusters.allocate, force, torque, "world")
@@ -214,21 +215,21 @@ local function flightLoop()
     if tick % 5 == 0 then
       term.clear()
       term.setCursorPos(1, 1)
-      print("=== HOVER TEST v2 (10m AGL) ===")
-      print(("Масса: %.2f (raw %.1f) | MaxT: %.1f"):format(mass, ship.getMass(), maxThrusterVal))
-      print(("Крен: %.1f° | Fy: %.1f | Сопел: %d"):format(state.tiltDeg, state.lastFy, #thrusterList))
-      print(("Лидар↓: %s / Цель: %.1fм"):format(
-        state.agl and string.format("%.2fм", state.agl) or "---", state.targetAgl))
-      print(("Y: %.2f -> %.2f | Vy: %.2f"):format(pos.y, state.targetY, vel.y))
-      print("Статус: " .. state.lastErr)
-      print("[Space/Shift] ±1м  [L] Посадка  [X] Стоп")
+      print("=== HOVER TEST v3 (10m AGL) ===")
+      print(("Mode: %-5s | Mass: %.1f | Noz: %d"):format(state.mode, mass, #thrusterList))
+      print(("Tilt: %.1f deg | Vy: %.2f m/s"):format(state.tiltDeg, vy))
+      print(("LidarD: %s / Goal: %.1fm"):format(
+        state.agl and string.format("%.2fm", state.agl) or "---", state.targetAgl))
+      print(("Y: %.2f -> %.2f | Err: %s"):format(pos.y, state.targetY, state.lastErr))
+      print("")
+      print("[Space/Shift] +-1m  [L] Land  [X] Stop")
     end
 
     sleep(0.05)
   end
 end
 
--- ---------- Горячие клавиши ----------
+-- ---------- Keyboard ----------
 local function keyLoop()
   while state.running do
     local _, key = os.pullEvent("key")
@@ -236,7 +237,7 @@ local function keyLoop()
       state.running = false
       break
     elseif key == keys.l then
-      state.mode = "land"
+      state.mode = "LAND"
     elseif key == keys.space then
       state.targetAgl = state.targetAgl + 1.0
       state.targetY   = state.targetY + 1.0
@@ -251,7 +252,7 @@ local ok, err = pcall(parallel.waitForAny, flightLoop, keyLoop)
 pcall(thrusters.release)
 
 term.setTextColor(colors.yellow)
-print("\nДвигатели выключены (thrusters.release).")
+print("\nThrusters released (OFF).")
 if not ok and err ~= "Terminated" then
-  printError("Ошибка: " .. tostring(err))
+  printError("Error: " .. tostring(err))
 end

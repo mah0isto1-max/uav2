@@ -1,10 +1,6 @@
 -- ============================================================================
--- hover_test.lua (v3) — 10m AGL Hover + Full 6-DOF Stabilization
--- Calibrated directly from diag.log:
---   - Measured effective rotational inertia in pN units: I_eff ~= 1.72
---   - Previous torque (43+ pN*m) was 10x too strong -> now capped at 8.0 pN*m
---   - Uses measured velocity (pos - prevPos)/dt + exact rad/s angular damping
---   - Clean ASCII HUD (no Cyrillic mojibake in CraftOS)
+-- hover_test.lua (v3-log) — 10m AGL Hover + Full 6-DOF Stabilization + hover.log
+-- Records first 250 ticks (12.5s) of flight to hover.log for exact PID tuning.
 --
 -- Controls:
 --   Space / Shift : +1m / -1m target height
@@ -16,20 +12,21 @@ local TARGET_AGL     = 10.0  -- target height above ground (blocks)
 local MAX_CLIMB_VEL  = 2.2   -- max climb/descent speed (m/s)
 local LAND_SPEED     = 0.65  -- landing speed (m/s)
 local TOUCHDOWN_DIST = 1.25  -- bottom Lidar cutoff for landing
+local MAX_LOG_TICKS  = 250   -- 12.5 seconds of flight telemetry
 
--- Attitude PID (total pN*m, calibrated for I_eff ~= 1.72 -> overdamped, zero flip!)
-local KP_TILT    = 7.0   -- horizon leveling (roll & pitch -> 0)
-local KD_TILT    = 6.5   -- angular rate damping (rad/s)
-local KP_YAW     = 3.5   -- heading hold
-local KD_YAW     = 4.5   -- yaw rate damping (rad/s)
-local MAX_TORQUE = 8.0   -- safe torque cap (prevents flipping / thrust starvation)
+-- Attitude PID (total pN*m)
+local KP_TILT    = 7.0
+local KD_TILT    = 6.5
+local KP_YAW     = 3.5
+local KD_YAW     = 4.5
+local MAX_TORQUE = 8.0
 
--- Position & Altitude PID (in m/s^2, multiplied by mass)
+-- Position & Altitude PID
 local KP_POS = 0.8
 local KD_VEL = 2.0
 local KP_ALT = 1.4
 local KD_ALT = 2.8
-local KI_ALT = 0.25      -- eliminates any small gravity/mass offset
+local KI_ALT = 0.25
 
 -- ---------- API Check ----------
 if not ship or not thrusters then
@@ -45,6 +42,14 @@ if #thrusterList == 0 then
 end
 
 local lidarDown = peripheral.wrap("bottom")
+
+-- ---------- Logger ----------
+local logFile = fs.open("hover.log", "w")
+local function logLine(s)
+  if logFile then
+    logFile.writeLine(s)
+  end
+end
 
 -- ---------- Math ----------
 local function clamp(v, lo, hi)
@@ -82,7 +87,7 @@ local function getForwardWorld(q)
   if ship.getComputerAxes then
     local ok, axes = pcall(ship.getComputerAxes, "world")
     if ok and axes and axes.right then
-      return axes.right -- right side of computer faces forward
+      return axes.right
     end
   end
   return quatRotate(q, { x = 1, y = 0, z = 0 })
@@ -117,6 +122,10 @@ local state = {
   lastErr   = "OK",
 }
 
+logLine(string.format("=== HOVER LOG v3 | mass=%.2f | p0=(%.2f,%.2f,%.2f) | d0=%s | targetY=%.2f ===",
+  ship.getMass(), p0.x, p0.y, p0.z, tostring(d0), state.targetY))
+logLine("tick | dt | errX errY errZ | vx vy vz | tilt | wx wy wz | fx fy fz | tx ty tz | agl | targetY | resF_err")
+
 -- ---------- Main Control Loop (20 Hz) ----------
 local function flightLoop()
   local tick = 0
@@ -137,7 +146,6 @@ local function flightLoop()
     local mass      = ship.getMass()
     local grav      = ship.getGravity("world")
 
-    -- Smooth finite-difference velocity (works even when ship.getVelocity reads 0)
     local rawVx = (pos.x - prevPos.x) / dt
     local rawVy = (pos.y - prevPos.y) / dt
     local rawVz = (pos.z - prevPos.z) / dt
@@ -147,7 +155,6 @@ local function flightLoop()
     vy = vy * 0.5 + rawVy * 0.5
     vz = vz * 0.5 + rawVz * 0.5
 
-    -- Angular velocity: degrees/sec -> rad/sec
     local wx = math.rad(angVelDeg.x or 0)
     local wy = math.rad(angVelDeg.y or 0)
     local wz = math.rad(angVelDeg.z or 0)
@@ -155,7 +162,6 @@ local function flightLoop()
     local upWorld = quatRotate(q, { x = 0, y = 1, z = 0 })
     state.tiltDeg = math.deg(math.acos(clamp(upWorld.y, -1, 1)))
 
-    -- Bottom Lidar (10 Hz)
     if tick % 2 == 0 then
       local d = readBottomLidar()
       if d and d > 0.1 then
@@ -167,7 +173,6 @@ local function flightLoop()
       end
     end
 
-    -- Vertical acceleration
     local ay
     if state.mode == "LAND" then
       if state.agl and state.agl <= TOUCHDOWN_DIST then
@@ -182,9 +187,12 @@ local function flightLoop()
       ay = clamp((desiredVy - vy) * KD_ALT + state.altInt * KI_ALT, -4.0, 5.0)
     end
 
-    -- Horizontal position hold
-    local ax = clamp((state.targetX - pos.x) * KP_POS - vx * KD_VEL, -2.5, 2.5)
-    local az = clamp((state.targetZ - pos.z) * KP_POS - vz * KD_VEL, -2.5, 2.5)
+    local errX = state.targetX - pos.x
+    local errY = state.targetY - pos.y
+    local errZ = state.targetZ - pos.z
+
+    local ax = clamp(errX * KP_POS - vx * KD_VEL, -2.5, 2.5)
+    local az = clamp(errZ * KP_POS - vz * KD_VEL, -2.5, 2.5)
 
     local force = {
       x = mass * (ax - grav.x),
@@ -192,7 +200,6 @@ local function flightLoop()
       z = mass * (az - grav.z),
     }
 
-    -- Attitude stabilization (calibrated directly to I_eff ~= 1.72)
     local tiltErr  = cross(upWorld, { x = 0, y = 1, z = 0 })
     local fwdWorld = getForwardWorld(q)
     local curYaw   = math.atan2(fwdWorld.z, fwdWorld.x)
@@ -204,19 +211,36 @@ local function flightLoop()
       z = clamp(tiltErr.z * KP_TILT - wz * KD_TILT, -MAX_TORQUE, MAX_TORQUE),
     }
 
+    local resFerr = 0
     local ok, res = pcall(thrusters.allocate, force, torque, "world")
     if ok and res and res.thrusts then
       local ok2, err2 = pcall(thrusters.setAll, res.thrusts)
       state.lastErr = ok2 and "OK" or tostring(err2)
+      if res.force then
+        local dfx = (res.force.x or 0) - force.x
+        local dfy = (res.force.y or 0) - force.y
+        local dfz = (res.force.z or 0) - force.z
+        resFerr = math.sqrt(dfx*dfx + dfy*dfy + dfz*dfz)
+      end
     else
       state.lastErr = tostring(res)
+    end
+
+    if tick <= MAX_LOG_TICKS then
+      logLine(string.format(
+        "%03d %.2f | %+.2f %+.2f %+.2f | %+.2f %+.2f %+.2f | %.1f | %+.2f %+.2f %+.2f | %+.1f %+.1f %+.1f | %+.2f %+.2f %+.2f | %s | %.2f | %.1f",
+        tick, dt, errX, errY, errZ, vx, vy, vz, state.tiltDeg,
+        wx, wy, wz, force.x, force.y, force.z, torque.x, torque.y, torque.z,
+        state.agl and string.format("%.2f", state.agl) or "-", state.targetY, resFerr
+      ))
+      if tick % 20 == 0 and logFile then logFile.flush() end
     end
 
     if tick % 5 == 0 then
       term.clear()
       term.setCursorPos(1, 1)
-      print("=== HOVER TEST v3 (10m AGL) ===")
-      print(("Mode: %-5s | Mass: %.1f | Noz: %d"):format(state.mode, mass, #thrusterList))
+      print("=== HOVER TEST v3 (LOG) ===")
+      print(("Mode: %-5s | Log: %d/%d"):format(state.mode, math.min(tick, MAX_LOG_TICKS), MAX_LOG_TICKS))
       print(("Tilt: %.1f deg | Vy: %.2f m/s"):format(state.tiltDeg, vy))
       print(("LidarD: %s / Goal: %.1fm"):format(
         state.agl and string.format("%.2fm", state.agl) or "---", state.targetAgl))
@@ -250,9 +274,13 @@ end
 
 local ok, err = pcall(parallel.waitForAny, flightLoop, keyLoop)
 pcall(thrusters.release)
+if logFile then
+  logFile.flush()
+  logFile.close()
+end
 
 term.setTextColor(colors.yellow)
-print("\nThrusters released (OFF).")
+print("\nThrusters released. Saved hover.log!")
 if not ok and err ~= "Terminated" then
   printError("Error: " .. tostring(err))
 end

@@ -1,10 +1,14 @@
 -- ============================================================================
--- hunter_test.lua (v2) — Fast Autonomous Recon UAV: 10m AGL + Player Pursuit
--- Fixed from test #1:
---   1. Flipped nose heading 180 deg (-axes.right) so it flies NOSE-FIRST!
---   2. Switched horizontal flight to a Velocity Controller (up to 10 m/s chase
---      speed — faster than a sprinting player!) with up to ~22 deg forward lean
---      (MAX_TILT_A = 4.5) and crisp braking when arriving at the player!
+-- hunter_test.lua (v3) — Fast Pursuit + Zero-Orbit Hover + Smart Obstacle Brake
+-- Fixed from test #2:
+--   1. Zero-orbit braking: uses real autopilot sqrt braking curve
+--      v = sqrt(2 * a_brake * dist) + adaptive tilt limit (up to ~16 deg when
+--      chasing far, smoothly drops to v7's dead-still ~7 deg when close!).
+--   2. Smart obstacle avoidance accounting for drone size (3x3x2) & speed:
+--      - Reaction distance scales with speed: 6.5 + speed * 1.2 blocks
+--      - Automatically BRAKES horizontal speed when obstacle is ahead while
+--        climbing +4 blocks over it!
+--      - Fast terrain-following climb if bottom Lidar sees rising ground.
 --
 -- Connections on UAV computer:
 --   bottom   : Bottom Lidar (altitude AGL)
@@ -24,31 +28,32 @@ local RADAR_BACK_PIN  = 3
 
 local TARGET_AGL      = 10.0  -- cruise/follow height above ground/player
 local PATROL_RADIUS   = 20.0  -- patrol circle radius around takeoff (blocks)
-local PATROL_SPEED    = 4.0   -- patrol cruise speed (m/s)
-local CHASE_SPEED     = 10.0  -- max pursuit speed (m/s — faster than sprint!)
-local STANDOFF_DIST   = 4.0   -- horizontal standoff distance from player
+local PATROL_SPEED    = 3.5   -- patrol cruise speed (m/s)
+local CHASE_SPEED     = 8.5   -- fast pursuit speed (faster than 5.6 m/s sprint)
+local BRAKE_DECEL     = 1.4   -- smooth sqrt braking decel (prevents overshoot!)
+local STANDOFF_DIST   = 4.5   -- horizontal standoff distance from player
 local LOST_TIMEOUT    = 5.0   -- seconds without radar lock before resuming patrol
-local OBSTACLE_DIST   = 6.0   -- front Lidar obstacle climb threshold (blocks)
-local MAX_CLIMB_VEL   = 3.0
+local DRONE_MARGIN    = 4.0   -- vertical clearance margin for drone body size
+local MAX_CLIMB_VEL   = 3.5
 local LAND_SPEED      = 0.65
 local TOUCHDOWN_DIST  = 1.25
 
 -- Attitude PID (v7 calibrated for 10 Hz)
-local KP_TILT    = 55.0
+local KP_TILT    = 52.0
 local KD_TILT    = 30.0
-local KP_YAW     = 24.0
+local KP_YAW     = 22.0
 local KD_YAW     = 16.0
-local MAX_TORQUE = 30.0
+local MAX_TORQUE = 28.0
 
 -- Altitude & Horizontal Velocity PID
 local KP_ALT     = 1.3
 local KD_ALT     = 2.2
 local KI_ALT     = 0.30
-local KP_POS_V   = 0.75  -- position error -> desired velocity (m/s per block)
-local KV_Z       = 2.6   -- direct RCS axis (local Z) velocity tracking
-local KV_X       = 2.2   -- tilt axis (local X) velocity tracking
-local MAX_TILT_A = 4.5   -- up to ~22 deg forward lean for fast pursuit!
-local MAX_Z_A    = 6.0   -- strong direct local-Z RCS braking/accel
+local KV_Z       = 2.4   -- direct RCS axis (local Z)
+local KV_X       = 1.65  -- tilt axis (local X): smooth, zero oscillation
+local MAX_TILT_HOVER = 1.4  -- ~7 deg when hovering close (v7 dead-still!)
+local MAX_TILT_CHASE = 3.2  -- ~16 deg when chasing far
+local MAX_Z_A        = 5.0
 
 -- ---------- API Check ----------
 if not ship or not thrusters then
@@ -167,8 +172,6 @@ local function findNearestPlayer(myPos)
                   x    = t.position.x or 0,
                   y    = t.position.y or 0,
                   z    = t.position.z or 0,
-                  vx   = (t.velocity and t.velocity.x) or 0,
-                  vz   = (t.velocity and t.velocity.z) or 0,
                   dist = math.sqrt(d2),
                 }
               end
@@ -224,7 +227,6 @@ local function wrapAngle(a)
   return a
 end
 
--- Flipped 180 deg from v1 so the actual NOSE faces the target!
 local function getNoseWorld(st, q)
   local r = (st.computerAxes and st.computerAxes.right) or quatRotate(q, { x = 1, y = 0, z = 0 })
   return { x = -r.x, y = -r.y, z = -r.z }
@@ -256,6 +258,7 @@ local state = {
   altInt       = 0.0,
   agl          = d0,
   frontDist    = nil,
+  obstacleHold = 0,        -- ticks remaining of obstacle-brake-and-climb
   tiltDeg      = 0.0,
   speed        = 0.0,
   radarsFound  = 0,
@@ -302,32 +305,43 @@ local function flightLoop()
     local upWorld = quatRotate(q, { x = 0, y = 1, z = 0 })
     state.tiltDeg = math.deg(math.acos(clamp(upWorld.y, -1, 1)))
 
-    -- 1) Sensors
-    local lidarPeriod = (state.mode == "LAND") and 3 or 10
+    -- 1) Bottom Lidar (terrain clearance + fast climb over rising hills!)
+    local lidarPeriod = (state.mode == "LAND") and 3 or 6
     if tick % lidarPeriod == 0 then
       local d = readLidar(lidarDown)
       if d and d > 0.1 then
         state.agl = d
         if state.mode ~= "LAND" and upWorld.y > 0.88 then
-          local groundY = pos.y - d
+          local groundY  = pos.y - d
           local desiredY = groundY + state.targetAgl
           if state.mode == "TRACK" and state.targetPlayer then
             desiredY = math.max(desiredY, state.targetPlayer.y + state.targetAgl)
           end
-          state.targetY = state.targetY * 0.75 + desiredY * 0.25
+          -- If ground suddenly rises close underneath (< 7m), climb FAST!
+          if d < (state.targetAgl - 3.0) then
+            state.targetY = math.max(state.targetY, desiredY)
+          else
+            state.targetY = state.targetY * 0.75 + desiredY * 0.25
+          end
         end
       end
     end
 
-    if tick % 8 == 4 and state.mode ~= "LAND" then
+    -- 2) Front Lidar (speed-scaled obstacle detection + brake & climb!)
+    if tick % 4 == 2 and state.mode ~= "LAND" then
       local fd = readLidar(lidarFront)
       state.frontDist = fd
-      if fd and fd < OBSTACLE_DIST then
-        state.targetY = math.max(state.targetY, pos.y + 2.5)
+      local safeFrontDist = 6.5 + state.speed * 1.2
+      if fd and fd < safeFrontDist then
+        state.obstacleHold = 12 -- brake and climb for ~1.2s
+        state.targetY = math.max(state.targetY, pos.y + DRONE_MARGIN)
       end
     end
+    if state.obstacleHold > 0 then
+      state.obstacleHold = state.obstacleHold - 1
+    end
 
-    -- 2) Poll both Aviation Radars every 6 ticks (~1.6 Hz) for PLAYERS only
+    -- 3) Aviation Radars (every 6 ticks, PLAYERS only)
     if tick % 6 == 0 and state.mode ~= "LAND" then
       local pl, rCount = findNearestPlayer(pos)
       state.radarsFound = rCount
@@ -343,7 +357,7 @@ local function flightLoop()
       end
     end
 
-    -- 3) Navigation -> desired horizontal velocity (desVx, desVz)
+    -- 4) Navigation -> goal position
     local maxSpd = PATROL_SPEED
 
     if state.mode == "PATROL" then
@@ -354,7 +368,7 @@ local function flightLoop()
         state.goalZ = state.homeZ + math.sin(state.patrolAngle) * PATROL_RADIUS
         local dx = state.goalX - pos.x
         local dz = state.goalZ - pos.z
-        if dx*dx + dz*dz > 1.0 then
+        if dx*dx + dz*dz > 1.5 then
           state.targetYaw = math.atan2(-dz, dx)
         end
       end
@@ -365,7 +379,7 @@ local function flightLoop()
       local dx = pl.x - pos.x
       local dz = pl.z - pos.z
       local hDist = math.sqrt(dx*dx + dz*dz)
-      if hDist > 0.5 then
+      if hDist > 0.6 then
         state.targetYaw = math.atan2(-dz, dx)
       end
       if hDist > STANDOFF_DIST then
@@ -373,6 +387,7 @@ local function flightLoop()
         state.goalX = pos.x + dx * ratio
         state.goalZ = pos.z + dz * ratio
       else
+        -- Inside standoff zone: lock current spot for zero-orbit hover!
         state.goalX = pos.x
         state.goalZ = pos.z
       end
@@ -384,22 +399,25 @@ local function flightLoop()
       maxSpd = PATROL_SPEED
     end
 
+    -- 5) Smooth square-root braking curve (zero overshoot, zero circling!)
     local errX = state.goalX - pos.x
     local errY = state.targetY - pos.y
     local errZ = state.goalZ - pos.z
+    local hErr = math.sqrt(errX*errX + errZ*errZ)
 
     local desVx, desVz = 0, 0
-    if state.mode ~= "LAND" then
-      desVx = errX * KP_POS_V
-      desVz = errZ * KP_POS_V
-      local dSpd = math.sqrt(desVx*desVx + desVz*desVz)
-      if dSpd > maxSpd then
-        desVx = (desVx / dSpd) * maxSpd
-        desVz = (desVz / dSpd) * maxSpd
+    if state.mode ~= "LAND" and state.obstacleHold == 0 and hErr > 0.35 then
+      -- Physics braking speed: v = sqrt(2 * a * d), capped at maxSpd
+      local desSpd = math.min(maxSpd, math.sqrt(2.0 * BRAKE_DECEL * hErr))
+      -- Extra gentle inside 2m so it settles dead-still without orbiting
+      if hErr < 2.0 then
+        desSpd = math.min(desSpd, hErr * 0.6)
       end
+      desVx = (errX / hErr) * desSpd
+      desVz = (errZ / hErr) * desSpd
     end
 
-    -- 4) Vertical Control
+    -- 6) Vertical Control
     local ay
     if state.mode == "LAND" then
       if state.agl and state.agl <= TOUCHDOWN_DIST then
@@ -410,10 +428,10 @@ local function flightLoop()
     else
       state.altInt    = clamp(state.altInt + errY * dt, -3.0, 3.0)
       local desiredVy = clamp(errY * KP_ALT, -MAX_CLIMB_VEL, MAX_CLIMB_VEL)
-      ay = clamp((desiredVy - vy) * KD_ALT + state.altInt * KI_ALT, -3.5, 5.0)
+      ay = clamp((desiredVy - vy) * KD_ALT + state.altInt * KI_ALT, -3.5, 5.5)
     end
 
-    -- 5) Horizontal Velocity Control (direct local-Z RCS + agile local-X tilt!)
+    -- 7) Horizontal Velocity Control with Adaptive Tilt Limit (zero orbit!)
     local zAxisW = quatRotate(q, { x = 0, y = 0, z = 1 })
     local zHoriz = normalize({ x = zAxisW.x, y = 0, z = zAxisW.z })
     local xAxisW = quatRotate(q, { x = 1, y = 0, z = 0 })
@@ -423,9 +441,16 @@ local function flightLoop()
     local curVZ = vx    * zHoriz.x + vz    * zHoriz.z
     local aLocZ = clamp((desVZ - curVZ) * KV_Z, -MAX_Z_A, MAX_Z_A)
 
+    -- Adaptive tilt: gentle ~7 deg when close/hovering, up to ~16 deg when chasing far!
+    local chaseBlend = clamp((hErr - 3.0) / 8.0, 0.0, 1.0)
+    local curMaxTiltA = MAX_TILT_HOVER + (MAX_TILT_CHASE - MAX_TILT_HOVER) * chaseBlend
+    if state.obstacleHold > 0 then
+      curMaxTiltA = MAX_TILT_CHASE -- allow strong braking lean if obstacle ahead!
+    end
+
     local desVX = desVx * xHoriz.x + desVz * xHoriz.z
     local curVX = vx    * xHoriz.x + vz    * xHoriz.z
-    local aLocX = clamp((desVX - curVX) * KV_X, -MAX_TILT_A, MAX_TILT_A)
+    local aLocX = clamp((desVX - curVX) * KV_X, -curMaxTiltA, curMaxTiltA)
 
     local desiredUp = normalize({
       x = xHoriz.x * aLocX,
@@ -452,20 +477,23 @@ local function flightLoop()
     local thrustsMap = solveNozzles(0.0, fLocY, fLocZ, tLoc.x, tLoc.y, tLoc.z)
     pcall(thrusters.setAll, thrustsMap)
 
-    -- 6) HUD
+    -- 8) HUD
     if tick % 10 == 0 then
       term.clear()
       term.setCursorPos(1, 1)
-      print("=== HUNTER UAV v2 (FAST CHASE) ===")
-      print(("Mode: %-6s | Spd: %.1f m/s | Tilt: %.0f"):format(state.mode, state.speed, state.tiltDeg))
-      print(("AGL: %s / %.0fm | Radars: %d"):format(
-        state.agl and string.format("%.1fm", state.agl) or "---", state.targetAgl, state.radarsFound))
+      print("=== HUNTER UAV v3 (SMART BRAKE) ===")
+      print(("Mode: %-6s | Spd: %.1f m/s | %s"):format(
+        state.mode, state.speed, state.obstacleHold > 0 and "OBSTACLE!" or ("Tilt " .. math.floor(state.tiltDeg) .. "d")))
+      print(("AGL: %s / %.0fm | Front: %s"):format(
+        state.agl and string.format("%.1fm", state.agl) or "---",
+        state.targetAgl,
+        state.frontDist and string.format("%.1fm", state.frontDist) or "---"))
       if state.targetPlayer then
         local pl = state.targetPlayer
-        print(("TARGET PLAYER: %.1fm"):format(pl.dist))
+        print(("TARGET PLAYER: %.1fm | Radars: %d"):format(pl.dist, state.radarsFound))
         print(("  X=%.1f Y=%.1f Z=%.1f"):format(pl.x, pl.y, pl.z))
       else
-        print("TARGET PLAYER: scanning...")
+        print(("TARGET PLAYER: scanning... (R:%d)"):format(state.radarsFound))
         print(("  Pos: %.1f, %.1f, %.1f"):format(pos.x, pos.y, pos.z))
       end
       print("[Spc/Shf]+-1m [P]Patrol/Hold [L]Land [X]Off")

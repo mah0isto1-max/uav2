@@ -192,6 +192,7 @@ local state = {
   targetX   = p0.x,
   targetZ   = p0.z,
   targetY   = d0 and (p0.y - d0 + TARGET_AGL) or (p0.y + TARGET_AGL),
+  curYaw    = getYaw(fwd0),
   targetYaw = getYaw(fwd0),
   altInt    = 0.0,
   agl       = d0,
@@ -297,6 +298,7 @@ local function flightLoop()
     local tiltErr  = cross(upWorld, desiredUp)
     local fwdWorld = (st.computerAxes and st.computerAxes.right) or xAxisW
     local curYaw   = getYaw(fwdWorld)
+    state.curYaw   = curYaw
     local yawErr   = wrapAngle(state.targetYaw - curYaw)
 
     local torqueW = {
@@ -352,9 +354,9 @@ local function keyLoop()
       state.targetAgl = math.max(2.0, state.targetAgl - 1.0)
       state.targetY   = state.targetY - 1.0
     elseif key == keys.q then
-      state.targetYaw = wrapAngle(state.targetYaw + math.rad(15))
+      state.targetYaw = wrapAngle(state.curYaw + math.rad(20))
     elseif key == keys.e then
-      state.targetYaw = wrapAngle(state.targetYaw - math.rad(15))
+      state.targetYaw = wrapAngle(state.curYaw - math.rad(20))
     end
   end
 end

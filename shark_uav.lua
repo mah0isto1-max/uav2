@@ -389,6 +389,8 @@ local state = {
   radarsFound  = #cachedRadars,
   radars       = {},
   lidarEnts    = {},
+  fusedTracks  = {},
+  nextTrackSeq = 1,
   power        = readPowerStats(),
   scansSent    = 0,
   -- Turtle mode
@@ -703,79 +705,176 @@ local function sensorLoop()
       end
     end
 
-    -- Dual Aviation Radars
-    local allRadars = {}
-    local seenIds = {}
-    local nearestPlayer = nil
+    -- ========================================================================
+    -- HYBRID SENSOR FUSION: Dual Aviation Radars + Dual 4096-Ray Lidars
+    -- Combines Radar long-range/through-wall velocity + Lidar precision & names
+    -- with persistent Track IDs and velocity coasting (zero handoff drops!)
+    -- ========================================================================
+    local rawRadar = {}
+    local seenRadarIds = {}
     for _, radar in ipairs(cachedRadars) do
       local ok, tracks = pcall(radar.getTracks)
       if ok and type(tracks) == "table" then
         for _, t in ipairs(tracks) do
           if t.position then
             local tid = tostring(t.id or (math.floor(t.position.x) .. "_" .. math.floor(t.position.z)))
-            if not seenIds[tid] then
-              seenIds[tid] = true
-              local tx = t.position.x or 0
-              local ty = t.position.y or 0
-              local tz = t.position.z or 0
-              local dx = tx - pos.x
-              local dy = ty - pos.y
-              local dz = tz - pos.z
-              local dist = math.sqrt(dx*dx + dy*dy + dz*dz)
+            if not seenRadarIds[tid] then
+              seenRadarIds[tid] = true
               local cat = string.upper(tostring(t.category or "OTHER"))
               if string.lower(tostring(t.entityType or "")) == "minecraft:player" then
                 cat = "PLAYER"
               end
-              local rec = {
-                id   = tid,
-                cat  = cat,
-                x    = math.floor(tx * 10) / 10,
-                y    = math.floor(ty * 10) / 10,
-                z    = math.floor(tz * 10) / 10,
-                vx   = t.velocity and (math.floor((t.velocity.x or 0) * 10) / 10) or 0,
-                vz   = t.velocity and (math.floor((t.velocity.z or 0) * 10) / 10) or 0,
-                dist = math.floor(dist * 10) / 10,
+              rawRadar[#rawRadar + 1] = {
+                rid = tid,
+                cat = cat,
+                x   = t.position.x or 0,
+                y   = t.position.y or 0,
+                z   = t.position.z or 0,
+                vx  = t.velocity and (t.velocity.x or 0) or 0,
+                vz  = t.velocity and (t.velocity.z or 0) or 0,
               }
-              allRadars[#allRadars + 1] = rec
-              if cat == "PLAYER" and (not nearestPlayer or dist < nearestPlayer.dist) then
-                nearestPlayer = rec
-              end
             end
           end
         end
       end
     end
-    -- Merge fresh Lidar-detected players & mobs (within last 2.0s) into target list
+
+    local rawLidar = {}
     for _, le in ipairs(state.lidarEnts) do
       if (now - (le.seenAt or 0)) <= 2.0 then
-        local merged = false
-        for _, r in ipairs(allRadars) do
-          local dx, dz = r.x - le.x, r.z - le.z
-          if (dx*dx + dz*dz) < 9.0 then
-            if le.name and le.name ~= "" then r.name = le.name end
-            merged = true
-            break
-          end
+        rawLidar[#rawLidar + 1] = le
+      end
+    end
+
+    -- Helper: find existing fused track by radar ID, player name, or nearest gate
+    local function findFusedTrack(rid, cat, name, x, z, maxGateSq)
+      if rid then
+        for _, ft in ipairs(state.fusedTracks) do
+          if ft.rid == rid then return ft end
         end
-        if not merged then
-          allRadars[#allRadars + 1] = le
-          if le.cat == "PLAYER" and (not nearestPlayer or le.dist < nearestPlayer.dist) then
-            nearestPlayer = le
+      end
+      if cat == "PLAYER" and name and name ~= "" then
+        for _, ft in ipairs(state.fusedTracks) do
+          if ft.cat == "PLAYER" and ft.name == name then return ft end
+        end
+      end
+      local best, bestD2 = nil, maxGateSq
+      for _, ft in ipairs(state.fusedTracks) do
+        local catOk = (ft.cat == cat) or (ft.cat == "OTHER") or (cat == "OTHER")
+        if catOk then
+          local dtC = math.min(2.0, now - ft.lastSeen)
+          local px = ft.x + ft.vx * dtC
+          local pz = ft.z + ft.vz * dtC
+          local dx, dz = x - px, z - pz
+          local d2 = dx*dx + dz*dz
+          if d2 < bestD2 then
+            bestD2 = d2
+            best = ft
           end
         end
       end
+      return best
     end
+
+    -- Clear per-cycle sensor flags
+    for _, ft in ipairs(state.fusedTracks) do
+      ft.hasRdr = false
+      ft.hasLdr = false
+    end
+
+    -- 1. Fuse Aviation Radar observations (long-range + velocity)
+    for _, r in ipairs(rawRadar) do
+      local ft = findFusedTrack(r.rid, r.cat, nil, r.x, r.z, 25.0)
+      if not ft then
+        ft = {
+          id = "T" .. tostring(state.nextTrackSeq),
+          rid = r.rid, cat = r.cat, name = nil,
+          x = r.x, y = r.y, z = r.z, vx = r.vx, vz = r.vz,
+          lastSeen = now, hasRdr = true, hasLdr = false,
+        }
+        state.nextTrackSeq = state.nextTrackSeq + 1
+        state.fusedTracks[#state.fusedTracks + 1] = ft
+      else
+        ft.rid = r.rid
+        if r.cat == "PLAYER" then ft.cat = "PLAYER" end
+        ft.x, ft.y, ft.z = r.x, r.y, r.z
+        ft.vx, ft.vz = r.vx, r.vz
+        ft.lastSeen = now
+        ft.hasRdr = true
+      end
+    end
+
+    -- 2. Fuse Lidar observations (pinpoint 3D position + exact player/mob name!)
+    for _, le in ipairs(rawLidar) do
+      local ft = findFusedTrack(nil, le.cat, le.name, le.x, le.z, 20.25)
+      if not ft then
+        ft = {
+          id = "T" .. tostring(state.nextTrackSeq),
+          rid = nil, cat = le.cat, name = le.name,
+          x = le.x, y = le.y, z = le.z, vx = 0, vz = 0,
+          lastSeen = now, hasRdr = false, hasLdr = true,
+        }
+        state.nextTrackSeq = state.nextTrackSeq + 1
+        state.fusedTracks[#state.fusedTracks + 1] = ft
+      else
+        local dtL = now - ft.lastSeen
+        if not ft.hasRdr and dtL > 0.05 and dtL < 2.0 then
+          ft.vx = ft.vx * 0.5 + ((le.x - ft.x) / dtL) * 0.5
+          ft.vz = ft.vz * 0.5 + ((le.z - ft.z) / dtL) * 0.5
+        end
+        if le.cat == "PLAYER" then ft.cat = "PLAYER" end
+        if le.name and le.name ~= "" then ft.name = le.name end
+        -- Lidar gives sharper exact coordinates inside 64m!
+        ft.x, ft.y, ft.z = le.x, le.y, le.z
+        ft.lastSeen = now
+        ft.hasLdr = true
+      end
+    end
+
+    -- 3. Build clean active target list (prune tracks stale > 2.5s; coast brief occlusions!)
+    local activeFused = {}
+    local allRadars = {}
+    local nearestPlayer = nil
+    for _, ft in ipairs(state.fusedTracks) do
+      local age = now - ft.lastSeen
+      if age <= 2.5 then
+        activeFused[#activeFused + 1] = ft
+        local px = ft.x + ft.vx * math.min(age, 1.0)
+        local pz = ft.z + ft.vz * math.min(age, 1.0)
+        local dx, dy, dz = px - pos.x, ft.y - pos.y, pz - pos.z
+        local dist = math.sqrt(dx*dx + dy*dy + dz*dz)
+        local srcTag = (ft.hasRdr and ft.hasLdr) and "R+L" or (ft.hasRdr and "RDR" or (ft.hasLdr and "LDR" or "MEM"))
+        local rec = {
+          id   = ft.id,
+          cat  = ft.cat,
+          name = ft.name,
+          src  = srcTag,
+          x    = math.floor(px * 10) / 10,
+          y    = math.floor(ft.y * 10) / 10,
+          z    = math.floor(pz * 10) / 10,
+          vx   = math.floor(ft.vx * 10) / 10,
+          vz   = math.floor(ft.vz * 10) / 10,
+          dist = math.floor(dist * 10) / 10,
+        }
+        allRadars[#allRadars + 1] = rec
+        if rec.cat == "PLAYER" and (not nearestPlayer or dist < nearestPlayer.dist) then
+          nearestPlayer = rec
+        end
+      end
+    end
+    state.fusedTracks = activeFused
 
     table.sort(allRadars, function(a, b) return a.dist < b.dist end)
     state.radars = allRadars
 
-    -- Remote Player Patrol Mode logic
+    -- Remote Player Patrol Mode logic (uses Hybrid Radar+Lidar!)
     if state.mode == "PATROL_PLAYERS" or state.mode == "CHASE_PLAYER" then
       if nearestPlayer then
         state.chasePlayer  = nearestPlayer
         state.lastPlayerAt = now
-        state.targetX      = nearestPlayer.x
-        state.targetZ      = nearestPlayer.z
+        -- Slight velocity lead (0.35s) for smooth interception of moving players
+        state.targetX      = nearestPlayer.x + nearestPlayer.vx * 0.35
+        state.targetZ      = nearestPlayer.z + nearestPlayer.vz * 0.35
         state.lockId       = nearestPlayer.id
         state.mode         = "CHASE_PLAYER"
       elseif state.mode == "CHASE_PLAYER" and (now - state.lastPlayerAt) > LOST_TIMEOUT then
@@ -787,14 +886,12 @@ local function sensorLoop()
       end
     elseif state.mode == "LOCK" and state.lockId then
       local matched = nil
-      -- 1. Exact ID match
       for _, r in ipairs(allRadars) do
         if r.id == state.lockId then
           matched = r
           break
         end
       end
-      -- 2. Match by player nickname if handoff occurred between Radar <-> Lidar
       if not matched and state.lockCat == "PLAYER" and state.lockName and state.lockName ~= "" then
         for _, r in ipairs(allRadars) do
           if r.cat == "PLAYER" and r.name == state.lockName then
@@ -804,15 +901,12 @@ local function sensorLoop()
           end
         end
       end
-      -- 3. Nearest-neighbor re-association (keeps lock on moving mobs/players even if ID changes!)
       if not matched then
-        local bestD2 = 144.0 -- 12-block tracking gate around last known position
+        local bestD2 = 225.0 -- 15-block re-acquisition gate
         for _, r in ipairs(allRadars) do
           local sameCat = (not state.lockCat) or (r.cat == state.lockCat)
-          local sameName = (not state.lockName) or (not r.name) or (r.name == state.lockName)
-          if sameCat and sameName then
-            local dx = r.x - state.targetX
-            local dz = r.z - state.targetZ
+          if sameCat then
+            local dx, dz = r.x - state.targetX, r.z - state.targetZ
             local d2 = dx*dx + dz*dz
             if d2 < bestD2 then
               bestD2 = d2
@@ -820,13 +914,11 @@ local function sensorLoop()
             end
           end
         end
-        if matched then
-          state.lockId = matched.id
-        end
+        if matched then state.lockId = matched.id end
       end
       if matched then
-        state.targetX  = matched.x
-        state.targetZ  = matched.z
+        state.targetX  = matched.x + matched.vx * 0.35
+        state.targetZ  = matched.z + matched.vz * 0.35
         state.lockCat  = matched.cat
         if matched.name and matched.name ~= "" then state.lockName = matched.name end
       end

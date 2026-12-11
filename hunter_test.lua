@@ -21,14 +21,14 @@ local RADAR_FRONT_PIN = 2
 local RADAR_BACK_PIN  = 3
 
 local TARGET_AGL      = 10.0  -- cruise/follow height above ground/player
-local PATROL_RADIUS   = 22.0  -- patrol circle radius around takeoff (blocks)
-local PATROL_SPEED    = 5.5   -- patrol cruise speed (m/s)
-local CHASE_SPEED     = 13.0  -- fast pursuit speed (m/s)
-local BRAKE_DECEL     = 2.0   -- crisp sqrt braking decel
-local STANDOFF_DIST   = 4.5   -- horizontal standoff distance from player
+local PATROL_RADIUS   = 25.0  -- patrol circle radius around takeoff (blocks)
+local PATROL_SPEED    = 8.0   -- patrol cruise speed (m/s)
+local CHASE_SPEED     = 25.0  -- high-speed pursuit (25 m/s!)
+local BRAKE_DECEL     = 4.2   -- strong sqrt braking decel from 25 m/s
+local STANDOFF_DIST   = 5.0   -- horizontal standoff distance from player
 local LOST_TIMEOUT    = 5.0   -- seconds without radar lock before resuming patrol
-local DRONE_MARGIN    = 4.0   -- vertical clearance margin for drone body size
-local MAX_CLIMB_VEL   = 4.5
+local DRONE_MARGIN    = 4.5   -- vertical clearance margin for drone body size
+local MAX_CLIMB_VEL   = 6.5
 local LAND_SPEED      = 0.65
 local TOUCHDOWN_DIST  = 1.25
 local MAX_LOG_TICKS   = 400   -- 40s of full 10 Hz telemetry -> hunter.log
@@ -39,21 +39,21 @@ local LAND_PATCH_R    = 2.2   -- check center + 4 corners (+-2.2 blocks)
 local LAND_FLAT_MAX   = 0.55  -- max height spread (blocks) to count as flat!
 
 -- Attitude PID (calibrated for pure 10 Hz)
-local KP_TILT    = 55.0
+local KP_TILT    = 58.0
 local KD_TILT    = 32.0
-local KP_YAW     = 18.0
+local KP_YAW     = 20.0
 local KD_YAW     = 16.0
-local MAX_TORQUE = 30.0
+local MAX_TORQUE = 32.0
 
 -- Altitude & Horizontal Velocity PID
-local KP_ALT         = 1.3
+local KP_ALT         = 1.4
 local KD_ALT         = 2.2
 local KI_ALT         = 0.30
-local KV_Z           = 2.4
-local KV_X           = 1.05
+local KV_Z           = 2.6
+local KV_X           = 1.15
 local MAX_TILT_HOVER = 1.4
-local MAX_TILT_CHASE = 4.8
-local MAX_Z_A        = 7.5
+local MAX_TILT_CHASE = 7.5   -- ~34 deg forward lean for 25 m/s sprint!
+local MAX_Z_A        = 10.0
 
 -- ---------- API Check ----------
 if not ship or not thrusters then
@@ -281,7 +281,7 @@ local function startLandSearch(px, pz)
   state.goalZ        = pz
 end
 
-logLine(string.format("=== HUNTER LOG v7 (Smart Turtle + Fast FlatLand) | mass=%.2f | radars=%d | targetY=%.2f ===",
+logLine(string.format("=== HUNTER LOG v8 (25 m/s + Turtle + FlatLand) | mass=%.2f | radars=%d | targetY=%.2f ===",
   st0.mass, #cachedRadars, state.targetY))
 logLine("tick dt mode | pos(x,y,z) | vel(x,y,z) spd | tilt upY | agl fDist obs | hErr desSpd | aLocX aLocZ | fLocY fLocZ | tx ty tz | plDist")
 
@@ -291,13 +291,13 @@ local function sensorLoop()
     local pos = state.curPos
     local now = os.clock()
 
-    -- Bottom Lidar (valid only when upright enough, upY > 0.7)
-    if state.upY > 0.7 then
+    -- Bottom Lidar (valid even at 34 deg forward sprint lean, upY > 0.72)
+    if state.upY > 0.72 then
       local d = readLidar(lidarDown)
       if d and d > 0.1 then
         state.agl = d
         if state.mode == "PATROL" or state.mode == "TRACK" or state.mode == "HOLD" then
-          local groundY  = pos.y - d
+          local groundY  = pos.y - d * state.upY
           local desiredY = groundY + state.targetAgl
           if state.mode == "TRACK" and state.targetPlayer then
             desiredY = math.max(desiredY, state.targetPlayer.y + state.targetAgl)
@@ -705,7 +705,7 @@ local function flightLoop()
     if tick % 10 == 0 then
       term.clear()
       term.setCursorPos(1, 1)
-      print("=== HUNTER UAV v7 (SMART TURTLE) ===")
+      print("=== HUNTER UAV v8 (25 m/s TURBO) ===")
       print(("Mode: %-9s | Spd: %.1f | Tilt: %.0f"):format(state.mode, state.speed, state.tiltDeg))
       print(("AGL: %s / %.0fm | Front: %s"):format(
         state.agl and string.format("%.1fm", state.agl) or "---",

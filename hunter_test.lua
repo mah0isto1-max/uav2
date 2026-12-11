@@ -1,15 +1,11 @@
 -- ============================================================================
--- hunter_test.lua (v4) — Silky-Smooth 10 Hz Flight + Parallel Sensor Coroutine
--- Fixed from v3 hunter.log:
---   - v3 polled 2 radars + 2 lidars INSIDE flightLoop, causing a 0.50s freeze
---     every 6 ticks that threw the drone sideways!
---   - v4 moves ALL radar & lidar polling into a separate parallel coroutine
---     (sensorLoop) AND caches the radar peripheral handles!
---   - flightLoop now runs at pure, uninterrupted 10 Hz (dt = 0.10s ALWAYS)!
---   - Keeps persistent full telemetry logging in hunter.log (400 ticks).
+-- hunter_test.lua (v6) — 10m AGL Patrol + Fast Player Pursuit
+--                      + Turtle Mode ("Неваляшка" 180-deg Self-Righting!)
+--                      + Smart Flat-Ground Landing Search (bottom Lidar)
+--                      + Persistent Full Telemetry Logging (hunter.log)
 --
 -- Connections on UAV computer:
---   bottom   : Bottom Lidar (altitude AGL)
+--   bottom   : Bottom Lidar (altitude AGL + flat landing zone scanner)
 --   right    : Front Lidar (obstacle avoidance, faces forward)
 --   Signal 2 : Signal Port -> Front Aviation Radar (Create Radar)
 --   Signal 3 : Signal Port -> Back Aviation Radar (Create Radar)
@@ -17,7 +13,7 @@
 -- Controls:
 --   Space / Shift : +1m / -1m target height
 --   P             : toggle Patrol / Hold Home
---   L             : smooth landing (bottom Lidar)
+--   L             : smart landing (searches for a flat clearing first!)
 --   X / Ctrl+T    : immediate stop (thrusters.release)
 -- ============================================================================
 
@@ -26,8 +22,8 @@ local RADAR_BACK_PIN  = 3
 
 local TARGET_AGL      = 10.0  -- cruise/follow height above ground/player
 local PATROL_RADIUS   = 22.0  -- patrol circle radius around takeoff (blocks)
-local PATROL_SPEED    = 5.5   -- 1.5x faster patrol cruise speed (m/s)
-local CHASE_SPEED     = 13.0  -- 1.5x faster pursuit speed (m/s!)
+local PATROL_SPEED    = 5.5   -- patrol cruise speed (m/s)
+local CHASE_SPEED     = 13.0  -- fast pursuit speed (m/s)
 local BRAKE_DECEL     = 2.0   -- crisp sqrt braking decel
 local STANDOFF_DIST   = 4.5   -- horizontal standoff distance from player
 local LOST_TIMEOUT    = 5.0   -- seconds without radar lock before resuming patrol
@@ -37,21 +33,26 @@ local LAND_SPEED      = 0.65
 local TOUCHDOWN_DIST  = 1.25
 local MAX_LOG_TICKS   = 400   -- 40s of full 10 Hz telemetry -> hunter.log
 
--- Attitude PID (v7 calibrated for pure 10 Hz)
+-- Flat-ground landing search parameters
+local LAND_SCAN_AGL   = 6.5   -- altitude while scanning for a flat spot
+local LAND_PATCH_R    = 2.2   -- check center + 4 corners (+-2.2 blocks)
+local LAND_FLAT_MAX   = 0.55  -- max height spread (blocks) to count as flat!
+
+-- Attitude PID (calibrated for pure 10 Hz)
 local KP_TILT    = 55.0
 local KD_TILT    = 32.0
 local KP_YAW     = 18.0
 local KD_YAW     = 16.0
 local MAX_TORQUE = 30.0
 
--- Altitude & Horizontal Velocity PID (smooth pitch -> zero wobble in flight!)
+-- Altitude & Horizontal Velocity PID
 local KP_ALT         = 1.3
 local KD_ALT         = 2.2
 local KI_ALT         = 0.30
 local KV_Z           = 2.4
-local KV_X           = 1.05  -- smooth, zero pitch-pumping while cruising/chasing
+local KV_X           = 1.05
 local MAX_TILT_HOVER = 1.4
-local MAX_TILT_CHASE = 4.8   -- ~24 deg forward lean for fast 13 m/s chase!
+local MAX_TILT_CHASE = 4.8
 local MAX_Z_A        = 7.5
 
 -- ---------- API Check ----------
@@ -217,9 +218,19 @@ local q0    = st0.orientation
 local nose0 = getNoseWorld(st0, q0)
 local d0    = readLidar(lidarDown)
 
+-- 5-point flatness probe offsets around a candidate landing center
+local PROBE_OFFSETS = {
+  { 0, 0 },
+  {  LAND_PATCH_R, 0 },
+  { -LAND_PATCH_R, 0 },
+  { 0,  LAND_PATCH_R },
+  { 0, -LAND_PATCH_R },
+}
+
 local state = {
   running      = true,
-  mode         = "PATROL", -- "PATROL" | "TRACK" | "HOLD" | "LAND"
+  mode         = "PATROL", -- "PATROL" | "TRACK" | "HOLD" | "LAND_SCAN" | "LAND" | "SELF_RIGHT"
+  prevMode     = "PATROL",
   homeX        = p0.x,
   homeZ        = p0.z,
   patrolAngle  = 0.0,
@@ -240,51 +251,80 @@ local state = {
   radarsFound  = #cachedRadars,
   targetPlayer = nil,
   lastSeenAt   = -999,
+  -- Turtle mode ("неваляшка") state
+  selfRightTicks = 0,
+  -- Flat-ground landing search state
+  landCenterX  = p0.x,
+  landCenterZ  = p0.z,
+  landSpiral   = 0,
+  landProbeIdx = 1,
+  landSamples  = {},
+  landSettle   = 0,
+  landGroundY  = nil,
+  landSpread   = nil,
 }
 
-logLine(string.format("=== HUNTER LOG v5 (1.5x Fast + Smooth Pitch) | mass=%.2f | radars=%d | targetY=%.2f ===",
+local function startLandSearch(px, pz)
+  state.mode         = "LAND_SCAN"
+  state.landCenterX  = px
+  state.landCenterZ  = pz
+  state.landSpiral   = 0
+  state.landProbeIdx = 1
+  state.landSamples  = {}
+  state.landSettle   = 0
+  state.landSpread   = nil
+  state.goalX        = px
+  state.goalZ        = pz
+end
+
+logLine(string.format("=== HUNTER LOG v6 (Turtle + FlatLand) | mass=%.2f | radars=%d | targetY=%.2f ===",
   st0.mass, #cachedRadars, state.targetY))
-logLine("tick dt mode | pos(x,y,z) | vel(x,y,z) spd | tilt | agl fDist obs | hErr desSpd | aLocX aLocZ | fLocY fLocZ | tx ty tz | plDist")
+logLine("tick dt mode | pos(x,y,z) | vel(x,y,z) spd | tilt upY | agl fDist obs | hErr desSpd | aLocX aLocZ | fLocY fLocZ | tx ty tz | plDist")
 
 -- ---------- Parallel Sensor Coroutine (NEVER blocks flightLoop!) ----------
 local function sensorLoop()
-  local cycle = 0
   while state.running do
-    cycle = cycle + 1
     local pos = state.curPos
     local now = os.clock()
 
-    -- Bottom Lidar
-    local d = readLidar(lidarDown)
-    if d and d > 0.1 then
-      state.agl = d
-      if state.mode ~= "LAND" and state.upY > 0.88 then
-        local groundY  = pos.y - d
-        local desiredY = groundY + state.targetAgl
-        if state.mode == "TRACK" and state.targetPlayer then
-          desiredY = math.max(desiredY, state.targetPlayer.y + state.targetAgl)
-        end
-        if d < (state.targetAgl - 3.0) then
-          state.targetY = math.max(state.targetY, desiredY)
-        else
-          state.targetY = state.targetY * 0.75 + desiredY * 0.25
+    -- Bottom Lidar (valid only when upright enough, upY > 0.7)
+    if state.upY > 0.7 then
+      local d = readLidar(lidarDown)
+      if d and d > 0.1 then
+        state.agl = d
+        if state.mode == "PATROL" or state.mode == "TRACK" or state.mode == "HOLD" then
+          local groundY  = pos.y - d
+          local desiredY = groundY + state.targetAgl
+          if state.mode == "TRACK" and state.targetPlayer then
+            desiredY = math.max(desiredY, state.targetPlayer.y + state.targetAgl)
+          end
+          if d < (state.targetAgl - 3.0) then
+            state.targetY = math.max(state.targetY, desiredY)
+          else
+            state.targetY = state.targetY * 0.75 + desiredY * 0.25
+          end
+        elseif state.mode == "LAND_SCAN" then
+          local groundY = pos.y - d
+          state.targetY = state.targetY * 0.7 + (groundY + LAND_SCAN_AGL) * 0.3
         end
       end
     end
 
-    -- Front Lidar
-    if state.mode ~= "LAND" then
-      local fd = readLidar(lidarFront)
-      state.frontDist = fd
-      local safeFrontDist = 6.5 + state.speed * 1.2
-      if fd and fd < safeFrontDist then
-        state.obstacleHold = 12
-        state.targetY = math.max(state.targetY, pos.y + DRONE_MARGIN)
+    -- Front Lidar (obstacle avoidance during flight)
+    if state.mode == "PATROL" or state.mode == "TRACK" or state.mode == "HOLD" or state.mode == "LAND_SCAN" then
+      if state.upY > 0.7 then
+        local fd = readLidar(lidarFront)
+        state.frontDist = fd
+        local safeFrontDist = 6.5 + state.speed * 1.2
+        if fd and fd < safeFrontDist then
+          state.obstacleHold = 12
+          state.targetY = math.max(state.targetY, pos.y + DRONE_MARGIN)
+        end
       end
     end
 
-    -- Cached Aviation Radars (PLAYERS only)
-    if state.mode ~= "LAND" and #cachedRadars > 0 then
+    -- Cached Aviation Radars (PLAYERS only; paused while landing or self-righting)
+    if (state.mode == "PATROL" or state.mode == "TRACK" or state.mode == "HOLD") and #cachedRadars > 0 then
       local best = nil
       local bestDistSq = math.huge
       for _, radar in ipairs(cachedRadars) do
@@ -325,11 +365,11 @@ local function sensorLoop()
       end
     end
 
-    sleep(0.25)
+    sleep(0.20)
   end
 end
 
--- ---------- Pure 10 Hz Flight Control Loop (ONLY 2 mainThread calls!) ----------
+-- ---------- Pure 10 Hz Flight Control Loop ----------
 local function flightLoop()
   local tick = 0
   local prevPos = p0
@@ -371,11 +411,86 @@ local function flightLoop()
     state.upY     = upWorld.y
     state.tiltDeg = math.deg(math.acos(clamp(upWorld.y, -1, 1)))
 
+    -- ========================================================================
+    -- TURTLE MODE ("НЕВАЛЯШКА"): Auto-detect flipped (> 95 deg) & self-right!
+    -- ========================================================================
+    if state.mode ~= "SELF_RIGHT" and upWorld.y < -0.10 then
+      state.prevMode       = state.mode
+      state.mode           = "SELF_RIGHT"
+      state.selfRightTicks = 0
+      smoothALocX          = 0.0
+      state.altInt         = 0.0
+    end
+
+    if state.mode == "SELF_RIGHT" then
+      state.selfRightTicks = state.selfRightTicks + 1
+      local fLocY, fLocZ = 0.0, 0.0
+      local tLocX, tLocY, tLocZ = 0.0, 0.0, 0.0
+
+      if state.selfRightTicks <= 7 and upWorld.y < -0.2 then
+        -- Phase 1 (0.7s): Reverse thrust hop! Local -Y nozzles push STRAIGHT UP off the ground!
+        fLocY = -mass * (gMag + 7.5)
+        -- Gentle angular damping while hopping clear of the ground
+        local wLoc = quatRotateInv(q, { x = wx, y = wy, z = wz })
+        tLocX = clamp(-wLoc.x * 8.0, -10.0, 10.0)
+        tLocY = clamp(-wLoc.y * 8.0, -10.0, 10.0)
+        tLocZ = clamp(-wLoc.z * 8.0, -10.0, 10.0)
+      else
+        -- Phase 2: Roll cleanly upright around the light local-Z axis while pushing UP in world!
+        local fWorldUp = { x = 0, y = mass * (gMag + 3.5), z = 0 }
+        local fLocUp   = quatRotateInv(q, fWorldUp)
+        fLocY = fLocUp.y
+        fLocZ = fLocUp.z
+
+        local wLoc = quatRotateInv(q, { x = wx, y = wy, z = wz })
+        -- Target roll rate ~3.2 rad/s (~180 deg/s -> upright in ~0.8s!)
+        local targetRollRate = 3.2
+        tLocZ = clamp((targetRollRate - wLoc.z) * 14.0, -MAX_TORQUE, MAX_TORQUE)
+        tLocX = clamp(-wLoc.x * 16.0, -MAX_TORQUE, MAX_TORQUE)
+        tLocY = clamp(-wLoc.y * 12.0, -MAX_TORQUE, MAX_TORQUE)
+      end
+
+      local thrustsMap = solveNozzles(0.0, fLocY, fLocZ, tLocX, tLocY, tLocZ)
+      pcall(thrusters.setAll, thrustsMap)
+
+      -- Recovered upright! Resume previous mission smoothly
+      if upWorld.y > 0.72 then
+        state.mode = (state.prevMode == "SELF_RIGHT") and "PATROL" or state.prevMode
+        state.targetY = pos.y + 3.0
+        state.goalX   = pos.x
+        state.goalZ   = pos.z
+        local noseNow = getNoseWorld(st, q)
+        state.targetYaw = getYaw(noseNow)
+      end
+
+      if tick <= MAX_LOG_TICKS then
+        logLine(string.format(
+          "%03d %.2f %-6s | %.1f %.1f %.1f | %+.1f %+.1f %+.1f %.1f | %.1f %+.2f | %s - 0 | 0.0 0.0 | +0.00 +0.00 | %+.0f %+.0f | %+.1f %+.1f %+.1f | -",
+          tick, dt, "FLIP", pos.x, pos.y, pos.z, vx, vy, vz, state.speed,
+          state.tiltDeg, upWorld.y, state.agl and string.format("%.1f", state.agl) or "-",
+          fLocY, fLocZ, tLocX, tLocY, tLocZ
+        ))
+        if tick % 10 == 0 and logFile then logFile.flush() end
+      end
+
+      if tick % 5 == 0 then
+        term.clear()
+        term.setCursorPos(1, 1)
+        print("=== TURTLE MODE (SELF-RIGHTING) ===")
+        print(("Tilt: %.0f deg | upY: %+.2f | t: %d"):format(state.tiltDeg, upWorld.y, state.selfRightTicks))
+        print(("Phase: %s"):format(state.selfRightTicks <= 7 and "1: REVERSE HOP" or "2: ROLL UPRIGHT"))
+        print("[X] Emergency Stop")
+      end
+      goto continue_loop
+    end
+
+    -- ========================================================================
+    -- NORMAL FLIGHT / PATROL / TRACK / FLAT-GROUND LANDING
+    -- ========================================================================
     if state.obstacleHold > 0 then
       state.obstacleHold = state.obstacleHold - 1
     end
 
-    -- Navigation -> goal position
     local maxSpd = PATROL_SPEED
 
     if state.mode == "PATROL" then
@@ -414,6 +529,64 @@ local function flightLoop()
       state.goalX = state.homeX
       state.goalZ = state.homeZ
       maxSpd = PATROL_SPEED
+
+    elseif state.mode == "LAND_SCAN" then
+      -- Visit 5 probe points around (landCenterX, landCenterZ) to check flatness!
+      local off = PROBE_OFFSETS[state.landProbeIdx]
+      state.goalX = state.landCenterX + off[1]
+      state.goalZ = state.landCenterZ + off[2]
+      maxSpd = 3.0
+
+      local pdx = state.goalX - pos.x
+      local pdz = state.goalZ - pos.z
+      if (pdx*pdx + pdz*pdz) < 0.8 and state.speed < 0.9 and upWorld.y > 0.94 and state.agl then
+        state.landSettle = state.landSettle + 1
+        if state.landSettle >= 3 then
+          state.landSamples[state.landProbeIdx] = pos.y - state.agl
+          state.landSettle = 0
+          state.landProbeIdx = state.landProbeIdx + 1
+
+          if state.landProbeIdx > #PROBE_OFFSETS then
+            -- Evaluate flatness of all 5 ground samples
+            local minG, maxG = math.huge, -math.huge
+            for _, gy in ipairs(state.landSamples) do
+              if gy < minG then minG = gy end
+              if gy > maxG then maxG = gy end
+            end
+            local spread = maxG - minG
+            state.landSpread = spread
+
+            if spread <= LAND_FLAT_MAX then
+              -- FLAT CLEARING FOUND! Move to center and descend!
+              state.goalX       = state.landCenterX
+              state.goalZ       = state.landCenterZ
+              state.landGroundY = (minG + maxG) * 0.5
+              state.mode        = "LAND"
+            else
+              -- Uneven (mountain/hill/tree)! Expand spiral 6 blocks to next candidate spot
+              state.landSpiral   = state.landSpiral + 1
+              local ang          = state.landSpiral * 1.25
+              local rad          = 6.0 + state.landSpiral * 2.5
+              state.landCenterX  = pos.x + math.cos(ang) * rad
+              state.landCenterZ  = pos.z + math.sin(ang) * rad
+              state.landProbeIdx = 1
+              state.landSamples  = {}
+            end
+          end
+        end
+      else
+        state.landSettle = 0
+      end
+
+    elseif state.mode == "LAND" then
+      maxSpd = 2.0
+      -- Safety check during descent: if ground underneath suddenly changes > 1.5m, re-scan!
+      if state.agl and state.landGroundY and upWorld.y > 0.94 then
+        local curGroundY = pos.y - state.agl
+        if math.abs(curGroundY - state.landGroundY) > 1.5 and state.agl > 2.2 then
+          startLandSearch(pos.x, pos.z)
+        end
+      end
     end
 
     -- Smooth sqrt braking curve
@@ -423,7 +596,7 @@ local function flightLoop()
     local hErr = math.sqrt(errX*errX + errZ*errZ)
 
     local desVx, desVz = 0, 0
-    if state.mode ~= "LAND" and state.obstacleHold == 0 and hErr > 0.35 then
+    if state.obstacleHold == 0 and hErr > 0.30 then
       local desSpd = math.min(maxSpd, math.sqrt(2.0 * BRAKE_DECEL * hErr))
       if hErr < 2.0 then
         desSpd = math.min(desSpd, hErr * 0.6)
@@ -439,7 +612,9 @@ local function flightLoop()
         state.running = false
         break
       end
-      ay = clamp((-LAND_SPEED - vy) * KD_ALT, -3.0, 3.0)
+      -- Wait until centered over flat spot before descending fast
+      local descent = (hErr < 1.2) and -LAND_SPEED or -0.2
+      ay = clamp((descent - vy) * KD_ALT, -3.0, 3.0)
     else
       state.altInt    = clamp(state.altInt + errY * dt, -3.0, 3.0)
       local desiredVy = clamp(errY * KP_ALT, -MAX_CLIMB_VEL, MAX_CLIMB_VEL)
@@ -465,7 +640,6 @@ local function flightLoop()
     local desVX = desVx * xHoriz.x + desVz * xHoriz.z
     local curVX = vx    * xHoriz.x + vz    * xHoriz.z
     local rawALocX = clamp((desVX - curVX) * KV_X, -curMaxTiltA, curMaxTiltA)
-    -- Smooth pitch command so the drone glides steadily instead of pumping 18d -> 1d -> 17d
     smoothALocX = smoothALocX * 0.6 + rawALocX * 0.4
     local aLocX = smoothALocX
 
@@ -497,11 +671,11 @@ local function flightLoop()
     if tick <= MAX_LOG_TICKS then
       local dSpdNow = math.sqrt(desVx*desVx + desVz*desVz)
       logLine(string.format(
-        "%03d %.2f %-6s | %.1f %.1f %.1f | %+.1f %+.1f %+.1f %.1f | %.1f | %s %s %d | %.1f %.1f | %+.2f %+.2f | %+.0f %+.0f | %+.1f %+.1f %+.1f | %s",
-        tick, dt, state.mode,
+        "%03d %.2f %-6s | %.1f %.1f %.1f | %+.1f %+.1f %+.1f %.1f | %.1f %+.2f | %s %s %d | %.1f %.1f | %+.2f %+.2f | %+.0f %+.0f | %+.1f %+.1f %+.1f | %s",
+        tick, dt, state.mode:sub(1, 6),
         pos.x, pos.y, pos.z,
         vx, vy, vz, state.speed,
-        state.tiltDeg,
+        state.tiltDeg, upWorld.y,
         state.agl and string.format("%.1f", state.agl) or "-",
         state.frontDist and string.format("%.1f", state.frontDist) or "-",
         state.obstacleHold,
@@ -517,13 +691,16 @@ local function flightLoop()
     if tick % 10 == 0 then
       term.clear()
       term.setCursorPos(1, 1)
-      print("=== HUNTER UAV v5 (FAST SMOOTH) ===")
-      print(("Mode: %-6s | dt: %.2f | Spd: %.1f"):format(state.mode, dt, state.speed))
+      print("=== HUNTER UAV v6 (TURTLE+LAND) ===")
+      print(("Mode: %-9s | Spd: %.1f | Tilt: %.0f"):format(state.mode, state.speed, state.tiltDeg))
       print(("AGL: %s / %.0fm | Front: %s"):format(
         state.agl and string.format("%.1fm", state.agl) or "---",
         state.targetAgl,
         state.frontDist and string.format("%.1fm", state.frontDist) or "---"))
-      if state.targetPlayer then
+      if state.mode == "LAND_SCAN" then
+        print(("LAND SCAN: pt %d/5 | spot #%d"):format(state.landProbeIdx, state.landSpiral + 1))
+        print(("  Last spread: %s"):format(state.landSpread and string.format("%.2fm", state.landSpread) or "---"))
+      elseif state.targetPlayer then
         local pl = state.targetPlayer
         print(("TARGET PLAYER: %.1fm | R:%d"):format(pl.dist, state.radarsFound))
         print(("  X=%.1f Y=%.1f Z=%.1f"):format(pl.x, pl.y, pl.z))
@@ -531,8 +708,10 @@ local function flightLoop()
         print(("TARGET PLAYER: scanning... (R:%d)"):format(state.radarsFound))
         print(("  Pos: %.1f, %.1f, %.1f"):format(pos.x, pos.y, pos.z))
       end
-      print("[Spc/Shf]+-1m [P]Patrol/Hold [L]Land [X]Off")
+      print("[Spc/Shf]+-1m [P]Patrol [L]FlatLand [X]Off")
     end
+
+    ::continue_loop::
   end
 end
 
@@ -544,9 +723,7 @@ local function keyLoop()
       state.running = false
       break
     elseif key == keys.l then
-      state.mode = "LAND"
-      state.goalX = state.curPos.x
-      state.goalZ = state.curPos.z
+      startLandSearch(state.curPos.x, state.curPos.z)
     elseif key == keys.p then
       state.mode = (state.mode == "HOLD") and "PATROL" or "HOLD"
     elseif key == keys.space then

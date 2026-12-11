@@ -386,6 +386,7 @@ local state = {
   obstacleHold = 0,
   radarsFound  = #cachedRadars,
   radars       = {},
+  lidarEnts    = {},
   power        = readPowerStats(),
   scansSent    = 0,
   -- Turtle mode
@@ -570,16 +571,42 @@ local function lidarScanLoop()
           nonSolid   = false,
           seeThrough = false,
           blockState = false,
-          entities   = false,
-          players    = false,
+          entities   = true,
+          players    = true,
           ownShip    = false,
         })
         if ok and type(hits) == "table" and #hits > 0 then
           local byCol = {}
           local pts = {}
+          local entsByKey = {}
+          local nowScan = os.clock()
+          local posNow = state.curPos
           for i = 1, #hits do
             local h = hits[i]
-            if h.position and h.block and h.block.id then
+            if h.entity and h.entity.position then
+              local ep = h.entity.position
+              local ex, ey, ez = ep.x or 0, ep.y or 0, ep.z or 0
+              local etype = string.lower(tostring(h.entity.type or ""))
+              local isPl = (tostring(h.type or "") == "player") or (etype == "minecraft:player")
+              local ename = tostring(h.entity.name or (isPl and "Player" or etype:gsub("^[^:]+:", "")))
+              local ek = (isPl and "P:" or "E:") .. ename .. ":" .. math.floor(ex / 2) .. "," .. math.floor(ez / 2)
+              if not entsByKey[ek] then
+                local dx, dy, dz = ex - posNow.x, ey - posNow.y, ez - posNow.z
+                entsByKey[ek] = {
+                  id     = "lidar_" .. ek,
+                  cat    = isPl and "PLAYER" or "MOB",
+                  name   = ename,
+                  src    = "LIDAR",
+                  x      = math.floor(ex * 10) / 10,
+                  y      = math.floor(ey * 10) / 10,
+                  z      = math.floor(ez * 10) / 10,
+                  vx     = 0,
+                  vz     = 0,
+                  dist   = math.floor(math.sqrt(dx*dx + dy*dy + dz*dz) * 10) / 10,
+                  seenAt = nowScan,
+                }
+              end
+            elseif h.position and h.block and h.block.id then
               local bx = math.floor(h.position.x)
               local by = math.floor(h.position.y)
               local bz = math.floor(h.position.z)
@@ -590,6 +617,13 @@ local function lidarScanLoop()
               end
             end
           end
+          -- Update live Lidar entities cache (separate from terrain map!)
+          local freshEnts = {}
+          for _, e in pairs(entsByKey) do
+            freshEnts[#freshEnts + 1] = e
+          end
+          state.lidarEnts = freshEnts
+
           for _, v in pairs(byCol) do
             pts[#pts + 1] = v
           end
@@ -697,6 +731,27 @@ local function sensorLoop()
         end
       end
     end
+    -- Merge fresh Lidar-detected players & mobs (within last 2.0s) into target list
+    for _, le in ipairs(state.lidarEnts) do
+      if (now - (le.seenAt or 0)) <= 2.0 then
+        local merged = false
+        for _, r in ipairs(allRadars) do
+          local dx, dz = r.x - le.x, r.z - le.z
+          if (dx*dx + dz*dz) < 9.0 then
+            if le.name and le.name ~= "" then r.name = le.name end
+            merged = true
+            break
+          end
+        end
+        if not merged then
+          allRadars[#allRadars + 1] = le
+          if le.cat == "PLAYER" and (not nearestPlayer or le.dist < nearestPlayer.dist) then
+            nearestPlayer = le
+          end
+        end
+      end
+    end
+
     table.sort(allRadars, function(a, b) return a.dist < b.dist end)
     state.radars = allRadars
 

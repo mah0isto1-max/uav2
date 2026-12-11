@@ -369,6 +369,7 @@ local state = {
   speed        = 0.0,
   targetAgl    = DEFAULT_AGL,
   orbitRadius  = DEFAULT_RADIUS,
+  maxSpeed     = TRANSIT_SPEED,
   orbitAngle   = 0.0,
   targetX      = p0.x,
   targetZ      = p0.z,
@@ -434,6 +435,9 @@ local function handleCommand(cmd)
   end
   if cmd.radius then
     state.orbitRadius = clamp(tonumber(cmd.radius) or state.orbitRadius, 6.0, 48.0)
+  end
+  if cmd.speed then
+    state.maxSpeed = clamp(tonumber(cmd.speed) or state.maxSpeed, 3.0, 25.0)
   end
 
   if act == "orbit" and cmd.x and cmd.z then
@@ -1075,7 +1079,7 @@ local function flightLoop()
       state.obstacleHold = state.obstacleHold - 1
     end
 
-    local maxSpd = TRANSIT_SPEED
+    local maxSpd = state.maxSpeed
     local isPointHover = false
 
     if state.mode == "HOVER" or state.mode == "RTH" then
@@ -1087,7 +1091,7 @@ local function flightLoop()
       if dx*dx + dz*dz > 16.0 then
         state.targetYaw = math.atan2(-dz, dx)
       end
-      maxSpd = TRANSIT_SPEED
+      maxSpd = state.maxSpeed
 
     elseif state.mode == "GOTO_LAND" then
       state.goalX = state.targetX
@@ -1099,7 +1103,7 @@ local function flightLoop()
       if d2 > 9.0 then
         state.targetYaw = math.atan2(-dz, dx)
       end
-      maxSpd = TRANSIT_SPEED
+      maxSpd = state.maxSpeed
       if d2 < 3.5 and state.speed < 2.0 then
         state.landGroundY = nil
         state.mode = "LAND"
@@ -1123,7 +1127,7 @@ local function flightLoop()
         state.goalZ = pos.z
         isPointHover = true
       end
-      maxSpd = TRANSIT_SPEED
+      maxSpd = state.maxSpeed
 
     elseif state.mode == "ORBIT" or state.mode == "LOCK" or state.mode == "PATROL_PLAYERS" then
       local cx = (state.mode == "PATROL_PLAYERS") and state.patrolX or state.targetX
@@ -1131,7 +1135,7 @@ local function flightLoop()
       local dxC = pos.x - cx
       local dzC = pos.z - cz
       local distC = math.sqrt(dxC*dxC + dzC*dzC)
-      local spdC = (state.mode == "PATROL_PLAYERS") and PATROL_SPEED or ORBIT_SPEED
+      local spdC = math.min((state.mode == "PATROL_PLAYERS") and PATROL_SPEED or ORBIT_SPEED, state.maxSpeed)
 
       if distC > state.orbitRadius + 10.0 then
         local ratio = (distC - state.orbitRadius) / distC
@@ -1139,7 +1143,7 @@ local function flightLoop()
         state.goalZ = pos.z - dzC * ratio
         state.orbitAngle = math.atan2(dzC, dxC)
         state.targetYaw = math.atan2(-(state.goalZ - pos.z), state.goalX - pos.x)
-        maxSpd = TRANSIT_SPEED
+        maxSpd = state.maxSpeed
       else
         local angSpeed = spdC / math.max(6.0, state.orbitRadius)
         state.orbitAngle = state.orbitAngle + angSpeed * dt

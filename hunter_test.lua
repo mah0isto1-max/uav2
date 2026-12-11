@@ -25,34 +25,34 @@ local RADAR_FRONT_PIN = 2
 local RADAR_BACK_PIN  = 3
 
 local TARGET_AGL      = 10.0  -- cruise/follow height above ground/player
-local PATROL_RADIUS   = 20.0  -- patrol circle radius around takeoff (blocks)
-local PATROL_SPEED    = 3.5   -- patrol cruise speed (m/s)
-local CHASE_SPEED     = 8.5   -- fast pursuit speed (faster than sprint!)
-local BRAKE_DECEL     = 1.4   -- smooth sqrt braking decel
+local PATROL_RADIUS   = 22.0  -- patrol circle radius around takeoff (blocks)
+local PATROL_SPEED    = 5.5   -- 1.5x faster patrol cruise speed (m/s)
+local CHASE_SPEED     = 13.0  -- 1.5x faster pursuit speed (m/s!)
+local BRAKE_DECEL     = 2.0   -- crisp sqrt braking decel
 local STANDOFF_DIST   = 4.5   -- horizontal standoff distance from player
 local LOST_TIMEOUT    = 5.0   -- seconds without radar lock before resuming patrol
 local DRONE_MARGIN    = 4.0   -- vertical clearance margin for drone body size
-local MAX_CLIMB_VEL   = 3.5
+local MAX_CLIMB_VEL   = 4.5
 local LAND_SPEED      = 0.65
 local TOUCHDOWN_DIST  = 1.25
 local MAX_LOG_TICKS   = 400   -- 40s of full 10 Hz telemetry -> hunter.log
 
 -- Attitude PID (v7 calibrated for pure 10 Hz)
-local KP_TILT    = 52.0
-local KD_TILT    = 30.0
-local KP_YAW     = 22.0
+local KP_TILT    = 55.0
+local KD_TILT    = 32.0
+local KP_YAW     = 18.0
 local KD_YAW     = 16.0
-local MAX_TORQUE = 28.0
+local MAX_TORQUE = 30.0
 
--- Altitude & Horizontal Velocity PID
+-- Altitude & Horizontal Velocity PID (smooth pitch -> zero wobble in flight!)
 local KP_ALT         = 1.3
 local KD_ALT         = 2.2
 local KI_ALT         = 0.30
 local KV_Z           = 2.4
-local KV_X           = 1.65
+local KV_X           = 1.05  -- smooth, zero pitch-pumping while cruising/chasing
 local MAX_TILT_HOVER = 1.4
-local MAX_TILT_CHASE = 3.2
-local MAX_Z_A        = 5.0
+local MAX_TILT_CHASE = 4.8   -- ~24 deg forward lean for fast 13 m/s chase!
+local MAX_Z_A        = 7.5
 
 -- ---------- API Check ----------
 if not ship or not thrusters then
@@ -242,7 +242,7 @@ local state = {
   lastSeenAt   = -999,
 }
 
-logLine(string.format("=== HUNTER LOG v4 (Parallel Sensors 10Hz) | mass=%.2f | radars=%d | targetY=%.2f ===",
+logLine(string.format("=== HUNTER LOG v5 (1.5x Fast + Smooth Pitch) | mass=%.2f | radars=%d | targetY=%.2f ===",
   st0.mass, #cachedRadars, state.targetY))
 logLine("tick dt mode | pos(x,y,z) | vel(x,y,z) spd | tilt | agl fDist obs | hErr desSpd | aLocX aLocZ | fLocY fLocZ | tx ty tz | plDist")
 
@@ -335,6 +335,7 @@ local function flightLoop()
   local prevPos = p0
   local prevClock = os.clock()
   local vx, vy, vz = 0, 0, 0
+  local smoothALocX = 0.0
 
   while state.running do
     tick = tick + 1
@@ -463,7 +464,10 @@ local function flightLoop()
 
     local desVX = desVx * xHoriz.x + desVz * xHoriz.z
     local curVX = vx    * xHoriz.x + vz    * xHoriz.z
-    local aLocX = clamp((desVX - curVX) * KV_X, -curMaxTiltA, curMaxTiltA)
+    local rawALocX = clamp((desVX - curVX) * KV_X, -curMaxTiltA, curMaxTiltA)
+    -- Smooth pitch command so the drone glides steadily instead of pumping 18d -> 1d -> 17d
+    smoothALocX = smoothALocX * 0.6 + rawALocX * 0.4
+    local aLocX = smoothALocX
 
     local desiredUp = normalize({
       x = xHoriz.x * aLocX,
@@ -513,7 +517,7 @@ local function flightLoop()
     if tick % 10 == 0 then
       term.clear()
       term.setCursorPos(1, 1)
-      print("=== HUNTER UAV v4 (10Hz PARALLEL) ===")
+      print("=== HUNTER UAV v5 (FAST SMOOTH) ===")
       print(("Mode: %-6s | dt: %.2f | Spd: %.1f"):format(state.mode, dt, state.speed))
       print(("AGL: %s / %.0fm | Front: %s"):format(
         state.agl and string.format("%.1fm", state.agl) or "---",

@@ -37,6 +37,7 @@ local DRONE_MARGIN    = 4.0   -- vertical clearance margin for drone body size
 local MAX_CLIMB_VEL   = 3.5
 local LAND_SPEED      = 0.65
 local TOUCHDOWN_DIST  = 1.25
+local MAX_LOG_TICKS   = 400   -- 40 seconds of full 10 Hz telemetry -> hunter.log
 
 -- Attitude PID (v7 calibrated for 10 Hz)
 local KP_TILT    = 52.0
@@ -132,6 +133,12 @@ end
 -- ---------- Peripherals ----------
 local lidarDown  = peripheral.wrap("bottom")
 local lidarFront = peripheral.wrap("right")
+
+-- ---------- Persistent Telemetry Logger (hunter.log) ----------
+local logFile = fs.open("hunter.log", "w")
+local function logLine(s)
+  if logFile then logFile.writeLine(s) end
+end
 
 local function readLidar(lidar)
   if not lidar or not lidar.raycast then return nil end
@@ -265,6 +272,10 @@ local state = {
   targetPlayer = nil,
   lastSeenAt   = -999,
 }
+
+logLine(string.format("=== HUNTER LOG v3 | mass=%.2f | p0=(%.2f,%.2f,%.2f) | targetY=%.2f ===",
+  st0.mass, p0.x, p0.y, p0.z, state.targetY))
+logLine("tick dt mode | pos(x,y,z) | vel(x,y,z) spd | tilt | agl fDist obs | hErr desSpd | aLocX aLocZ | fLocY fLocZ | tx ty tz | plDist")
 
 -- ---------- Main Control Loop (10 Hz) ----------
 local function flightLoop()
@@ -477,6 +488,26 @@ local function flightLoop()
     local thrustsMap = solveNozzles(0.0, fLocY, fLocZ, tLoc.x, tLoc.y, tLoc.z)
     pcall(thrusters.setAll, thrustsMap)
 
+    if tick <= MAX_LOG_TICKS then
+      local dSpdNow = math.sqrt(desVx*desVx + desVz*desVz)
+      logLine(string.format(
+        "%03d %.2f %-6s | %.1f %.1f %.1f | %+.1f %+.1f %+.1f %.1f | %.1f | %s %s %d | %.1f %.1f | %+.2f %+.2f | %+.0f %+.0f | %+.1f %+.1f %+.1f | %s",
+        tick, dt, state.mode,
+        pos.x, pos.y, pos.z,
+        vx, vy, vz, state.speed,
+        state.tiltDeg,
+        state.agl and string.format("%.1f", state.agl) or "-",
+        state.frontDist and string.format("%.1f", state.frontDist) or "-",
+        state.obstacleHold,
+        hErr, dSpdNow,
+        aLocX, aLocZ,
+        fLocY, fLocZ,
+        torqueW.x, torqueW.y, torqueW.z,
+        state.targetPlayer and string.format("%.1f", state.targetPlayer.dist) or "-"
+      ))
+      if tick % 10 == 0 and logFile then logFile.flush() end
+    end
+
     -- 8) HUD
     if tick % 10 == 0 then
       term.clear()
@@ -527,9 +558,13 @@ end
 
 local ok, err = pcall(parallel.waitForAny, flightLoop, keyLoop)
 pcall(thrusters.release)
+if logFile then
+  logFile.flush()
+  logFile.close()
+end
 
 term.setTextColor(colors.yellow)
-print("\nThrusters released (OFF).")
+print("\nThrusters released (OFF). Saved hunter.log.")
 if not ok and err ~= "Terminated" then
   printError("Error: " .. tostring(err))
 end

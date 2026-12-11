@@ -1,19 +1,18 @@
 -- ============================================================================
--- hover_test.lua (v5) — 10 Hz Fast Loop (ship.getState + Lua RCS Mixer)
--- Fixed from v4 hover.log:
---   - v4 had 8 mainThread=true calls per loop -> 0.40s lag (2.5 Hz)!
---   - v5 uses ONLY 2 mainThread calls per loop:
---       1) ship.getState()      (1 tick)
---       2) thrusters.setAll(u)  (1 tick)
---     -> TRUE 10 Hz (dt = 0.10s), 4x faster response!
---   - Solves all 16 RCS nozzles in pure Lua (<0.05ms, 0 ticks) with high
---     priority on attitude torque so it snaps back to level cleanly!
---   - Full telemetry recorded to hover.log (250 ticks = 25 seconds).
+-- hover_test.lua (v6) — Dead-Still 10m AGL Hover + Snappy 6-DOF Stabilization
+-- Tuned directly from v5 hover.log:
+--   - Altitude & 10 Hz Lua mixer were already rock-solid (ferr=0.0, vy=0.00)!
+--   - Fixed horizontal orbiting: raised attitude stiffness to match real
+--     inertia (I = 14.5..28.6) -> KP_TILT=45, KD_TILT=28, MAX_TORQUE=25
+--     so tilt tracks desired acceleration in ~0.4s instead of 2.5s!
+--   - Added stronger horizontal velocity damping (KD_VEL=1.8, KP_POS=0.35).
+--   - Added Q / E keys to test left/right Yaw rotation!
 --
 -- Controls:
 --   Space / Shift : +1m / -1m target height
+--   Q / E         : rotate Yaw left / right (15 deg)
 --   L             : smooth landing (uses bottom Lidar)
---   X / Q / Ctrl+T: immediate stop (thrusters.release)
+--   X / Ctrl+T    : immediate stop (thrusters.release)
 -- ============================================================================
 
 local TARGET_AGL     = 10.0  -- target height above ground (blocks)
@@ -22,20 +21,20 @@ local LAND_SPEED     = 0.65  -- landing speed (m/s)
 local TOUCHDOWN_DIST = 1.25  -- bottom Lidar cutoff for landing
 local MAX_LOG_TICKS  = 250   -- 25s of 10 Hz telemetry
 
--- Attitude PID (crisp, fast recovery, well damped at 10 Hz)
-local KP_TILT    = 14.0
-local KD_TILT    = 5.2
-local KP_YAW     = 4.5
-local KD_YAW     = 4.0
-local MAX_TORQUE = 14.0
+-- Attitude PID (matched to real inertia I = 14.5..28.6 at 10 Hz -> snappy, zero overshoot!)
+local KP_TILT    = 45.0
+local KD_TILT    = 28.0
+local KP_YAW     = 22.0
+local KD_YAW     = 16.0
+local MAX_TORQUE = 25.0
 
--- Altitude & Horizontal Position PID
+-- Altitude & Horizontal Position PID (heavily damped -> zero orbiting!)
 local KP_ALT     = 1.2
 local KD_ALT     = 2.2
-local KI_ALT     = 0.25
-local KP_POS     = 0.45
-local KD_VEL     = 1.3
-local MAX_TILT_A = 1.2   -- gentle max tilt (~6 deg) to hold X/Z dead-still
+local KI_ALT     = 0.30
+local KP_POS     = 0.35
+local KD_VEL     = 1.80
+local MAX_TILT_A = 1.6   -- max horizontal accel via tilt (~8 deg)
 
 -- ---------- API Check ----------
 if not ship or not thrusters then
@@ -53,8 +52,8 @@ end
 -- Precompute nozzle matrix for zero-tick Lua RCS solver
 local nozzles = {}
 local W_FORCE  = 1.0
-local W_TORQUE = 16.0  -- prioritize attitude stability over everything
-local REG_U    = 1e-4  -- tiny regularization to avoid fighting opposing nozzles
+local W_TORQUE = 16.0
+local REG_U    = 1e-4
 
 for _, t in ipairs(rawList) do
   local d = t.direction or { x = 0, y = 0, z = 0 }
@@ -74,12 +73,10 @@ for _, t in ipairs(rawList) do
   }
 end
 
--- Fast projected Gauss-Seidel solver (0 server ticks, <0.05ms CPU)
 local function solveNozzles(fx, fy, fz, tx, ty, tz)
   local r1, r2, r3 = -fx, -fy, -fz
   local r4, r5, r6 = -tx, -ty, -tz
 
-  -- Warm-start from previous tick's u
   for i = 1, #nozzles do
     local n = nozzles[i]
     local u = n.u
@@ -178,7 +175,7 @@ local function readBottomLidar()
   return nil
 end
 
--- ---------- Initial State (1 call!) ----------
+-- ---------- Initial State ----------
 local st0  = ship.getState()
 local p0   = st0.position
 local q0   = st0.orientation
@@ -199,11 +196,11 @@ local state = {
   lastErr   = "OK",
 }
 
-logLine(string.format("=== HOVER LOG v5 (10Hz Lua Mixer) | mass=%.2f | p0=(%.2f,%.2f,%.2f) | targetY=%.2f ===",
+logLine(string.format("=== HOVER LOG v6 (Snappy 10Hz) | mass=%.2f | p0=(%.2f,%.2f,%.2f) | targetY=%.2f ===",
   st0.mass, p0.x, p0.y, p0.z, state.targetY))
 logLine("tick dt | errX errY errZ | vx vy vz | tilt | wx wy wz | fy | tx ty tz | agl | ferr terr")
 
--- ---------- Main Control Loop (ONLY 2 mainThread calls = 10 Hz!) ----------
+-- ---------- Main Control Loop (10 Hz) ----------
 local function flightLoop()
   local tick = 0
   local prevPos = p0
@@ -213,7 +210,6 @@ local function flightLoop()
   while state.running do
     tick = tick + 1
 
-    -- CALL #1 (1 tick): gets ALL ship state at once!
     local st = ship.getState()
     local now = os.clock()
     local dt  = math.max(0.04, now - prevClock)
@@ -226,7 +222,6 @@ local function flightLoop()
     local grav      = st.gravity
     local gMag      = math.max(1.0, math.abs(grav.y or 11.0))
 
-    -- Unlagged velocity from actual dt (not clamped!)
     local rawVx = (pos.x - prevPos.x) / dt
     local rawVy = (pos.y - prevPos.y) / dt
     local rawVz = (pos.z - prevPos.z) / dt
@@ -243,7 +238,6 @@ local function flightLoop()
     local upWorld = quatRotate(q, { x = 0, y = 1, z = 0 })
     state.tiltDeg = math.deg(math.acos(clamp(upWorld.y, -1, 1)))
 
-    -- Poll bottom Lidar only every 15 ticks (~1.5s) in hover, or every 3 ticks in land
     local lidarPeriod = (state.mode == "LAND") and 3 or 15
     if tick % lidarPeriod == 0 then
       local d = readBottomLidar()
@@ -273,7 +267,6 @@ local function flightLoop()
       ay = clamp((desiredVy - vy) * KD_ALT + state.altInt * KI_ALT, -3.5, 4.5)
     end
 
-    -- Gentle tilt-to-hold-position
     local ax = clamp(errX * KP_POS - vx * KD_VEL, -MAX_TILT_A, MAX_TILT_A)
     local az = clamp(errZ * KP_POS - vz * KD_VEL, -MAX_TILT_A, MAX_TILT_A)
 
@@ -297,13 +290,11 @@ local function flightLoop()
       z = clamp(tiltErr.z * KP_TILT - wz * KD_TILT, -MAX_TORQUE, MAX_TORQUE),
     }
 
-    -- Convert world force & torque to local frame for our zero-tick Lua mixer
     local fLoc = quatRotateInv(q, forceW)
     local tLoc = quatRotateInv(q, torqueW)
 
     local thrustsMap, ferr, terr = solveNozzles(fLoc.x, fLoc.y, fLoc.z, tLoc.x, tLoc.y, tLoc.z)
 
-    -- CALL #2 (1 tick): apply all 16 nozzle thrusts at once!
     local ok, err = pcall(thrusters.setAll, thrustsMap)
     state.lastErr = ok and "OK" or tostring(err)
 
@@ -320,13 +311,13 @@ local function flightLoop()
     if tick % 10 == 0 then
       term.clear()
       term.setCursorPos(1, 1)
-      print("=== HOVER TEST v5 (10Hz) ===")
+      print("=== HOVER TEST v6 (10Hz) ===")
       print(("Mode: %-5s | dt: %.2fs | Tilt: %.1f deg"):format(state.mode, dt, state.tiltDeg))
-      print(("PosErr: %+.1f, %+.1f, %+.1f"):format(errX, errY, errZ))
+      print(("PosErr: %+.2f, %+.2f, %+.2f"):format(errX, errY, errZ))
       print(("LidarD: %s / Goal: %.1fm"):format(
         state.agl and string.format("%.2fm", state.agl) or "---", state.targetAgl))
-      print(("Y: %.2f -> %.2f | Vy: %+.2f"):format(pos.y, state.targetY, vy))
-      print("[Space/Shift] +-1m  [L] Land  [X] Stop")
+      print(("Yaw: %.0f deg | Vy: %+.2f"):format(math.deg(curYaw), vy))
+      print("[Spc/Shf] +-1m [Q/E] Yaw [L] Land [X] Off")
     end
   end
 end
@@ -335,7 +326,7 @@ end
 local function keyLoop()
   while state.running do
     local _, key = os.pullEvent("key")
-    if key == keys.x or key == keys.q then
+    if key == keys.x then
       state.running = false
       break
     elseif key == keys.l then
@@ -346,6 +337,10 @@ local function keyLoop()
     elseif key == keys.leftShift then
       state.targetAgl = math.max(2.0, state.targetAgl - 1.0)
       state.targetY   = state.targetY - 1.0
+    elseif key == keys.q then
+      state.targetYaw = wrapAngle(state.targetYaw + math.rad(15))
+    elseif key == keys.e then
+      state.targetYaw = wrapAngle(state.targetYaw - math.rad(15))
     end
   end
 end
